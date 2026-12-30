@@ -17,15 +17,15 @@ use epson_v600::scanner::{Resolution, ScanSettings, Source};
 use esint_v600::driver::{ColorMode, GammaConfig, ScanConfig, ScanSource, V600Driver};
 use esint_v600::usb::UsbTransport;
 use serde::Deserialize;
-use v600_cli::EMBEDDED_FIRMWARE;
-use v600_cli::usbfs::{UsbfsTransport, select_device};
 
+use crate::EMBEDDED_FIRMWARE;
 use crate::archive::Archive;
 use crate::imaging::{
     ColorProcessor, JpegOptions, PREVIEW_HEIGHT, PREVIEW_WIDTH, ScanFileEncoder, StreamingRgbResizer,
     THUMBNAIL_MAX_SIDE, VerticalResampler, embed_on_preview_canvas, encode_jpeg_to_writer,
     encode_mode_and_depth, format_extension, preview_rect, unpack_u16_le,
 };
+use crate::usbfs::{UsbfsTransport, select_device};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 

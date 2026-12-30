@@ -8,6 +8,9 @@ members = [
     "crates/v600-cli",
     "crates/v600-harness",
 ]
+default-members = [
+    "crates/v600-cli",
+]
 
 [workspace.package]
 version = "0.1.0-dev"
@@ -16,8 +19,9 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 epson-v600 = { path = "crates/epson-v600" }
+epson-v600-server = { path = "crates/server" }
+epson-v600-ui = { path = "crates/ui" }
 esint-v600 = { path = "crates/esint-v600" }
-v600-cli = { path = "crates/v600-cli" }
 v600-harness = { path = "crates/v600-harness" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std", "wasmbind"] }
 clap = { version = "4", features = ["derive"] }

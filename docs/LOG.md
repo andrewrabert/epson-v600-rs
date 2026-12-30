@@ -197,3 +197,18 @@ Eliminate the external `scanservjs-epsonv600-scanimage` Python/`scanimage`/`pyvi
 
 ### Verification
 - `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just test` (27 tests across all workspace crates, including end-to-end `VirtualV600` cold-boot Flatbed/TPU scans, all embedded ICC profile pairs, all 5 output formats, and `config.example.toml` parsing), and `just machete`: **PASS**.
+
+
+---
+
+## 2026-12-30 — Consolidate Server, Desktop UI, and CLI into Single `epson-v600-rs` Binary
+
+### What Was Done
+- Set `workspace.default-members = ["crates/v600-cli"]` in `Cargo.toml` so `cargo build --release` and `just build` build a single executable (`epson-v600-rs`) while excluding `v600-harness` and secondary targets from default builds.
+- Converted `crates/server` (`epson-v600-server`) into a library crate exposing `run(config_path)` alongside shared `usbfs`, `image`, and `EMBEDDED_FIRMWARE` modules (keeping crate dependencies strictly acyclic).
+- Converted `crates/ui` (`epson-v600-ui`) into a library crate exposing `run_native(appliance)` for the desktop window while preserving `crates/ui/src/main.rs` as the `wasm32` entry point for `trunk` (`just web-build`).
+- Renamed `crates/v600-cli`'s binary target to `epson-v600-rs` and added `epson-v600-rs server --config <path>` and `epson-v600-rs ui --appliance <url>` subcommands (skipping the CLI's `ctrlc` override for both so SIGINT behaves normally).
+- Updated `justfile` (`just build`, `just server`, `just ui`) and `AGENTS.md`.
+
+### Verification
+- `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just test` (27/27 tests), `just machete`, `just build`, `epson-v600-rs {--help, server --help, ui --help}`, and `just web-build` (`trunk build --release`): **PASS**.

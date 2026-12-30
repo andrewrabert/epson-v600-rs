@@ -1103,12 +1103,12 @@ version = "0.1.0-dev"
 dependencies = [
  "axum",
  "chrono",
- "clap",
  "epson-v600",
  "esint-v600",
  "jpeg-encoder",
  "mime_guess",
  "moxcms",
+ "png",
  "serde",
  "serde_with",
  "tempfile",
@@ -1119,7 +1119,6 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
- "v600-cli",
  "v600-harness",
  "zune-core",
  "zune-jpegxl",
@@ -1130,7 +1129,6 @@ name = "epson-v600-ui"
 version = "0.1.0-dev"
 dependencies = [
  "chrono",
- "clap",
  "eframe",
  "egui_extras",
  "ehttp",
@@ -4837,8 +4835,9 @@ version = "0.1.0-dev"
 dependencies = [
  "clap",
  "ctrlc",
+ "epson-v600-server",
+ "epson-v600-ui",
  "esint-v600",
- "png",
  "serde",
  "serde_json",
  "v600-harness",

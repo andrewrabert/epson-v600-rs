@@ -1,31 +1,10 @@
-//! The appliance's UI: a page in the browser it serves, or a window on a desktop.
-
-use crate::app::App;
-
-mod app;
-mod appliance;
-mod scan_page;
-mod scans_page;
-
-const TITLE: &str = "Epson Perfection V600 Photo";
+//! The browser entry point for `trunk` (`just web-build`).
+//! For the desktop window, run `epson-v600-rs ui`.
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(clap::Parser)]
-#[command(name = epson_v600::APP_NAME, version = epson_v600::APP_VERSION)]
-struct Cli {
-    /// Where the appliance is served
-    #[arg(long, default_value = "http://epson-v600")]
-    appliance: String,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn main() -> eframe::Result {
-    let cli = <Cli as clap::Parser>::parse();
-    eframe::run_native(
-        TITLE,
-        eframe::NativeOptions::default(),
-        Box::new(move |cc| Ok(Box::new(App::new(cc, cli.appliance)))),
-    )
+fn main() {
+    eprintln!("Use `epson-v600-rs ui` to launch the desktop UI (this target is for wasm32/trunk).");
+    std::process::exit(1);
 }
 
 /// The page is served by the appliance itself, so the appliance is wherever the page came from.
@@ -47,7 +26,7 @@ fn main() {
                 Box::new(|cc| {
                     let location = &cc.integration_info.web_info.location;
                     let origin = format!("{}//{}", location.protocol, location.host);
-                    Ok(Box::new(App::new(cc, origin)))
+                    Ok(Box::new(epson_v600_ui::App::new(cc, origin)))
                 }),
             )
             .await

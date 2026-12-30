@@ -1,18 +1,18 @@
 set default-list := true
 
-# Build the server and the desktop UI
+# Build the single `epson-v600-rs` binary (CLI, server, and desktop UI)
 build:
-    cargo build --workspace
+    cargo build
 
 # Run the server, e.g. `just server --config config.example.toml`
 [positional-arguments]
 server *args:
-    cargo run -p epson-v600-server -- "$@"
+    cargo run -p v600-cli -- server "$@"
 
 # Run the UI in a desktop window, e.g. `just ui --appliance http://epson-v600`
 [positional-arguments]
 ui *args:
-    cargo run -p epson-v600-ui -- "$@"
+    cargo run -p v600-cli -- ui "$@"
 
 # Install the web build tool
 web-setup:

@@ -14,23 +14,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use epson_v600_server::EMBEDDED_FIRMWARE;
+use epson_v600_server::image::{ImageFormat, ImageSpec, StreamingImageWriter};
+use epson_v600_server::usbfs::{UsbfsTransport, discover_v600_devices, select_device};
 use esint_v600::driver::{
     ColorMode, FBF_MAX_HEIGHT_IN, FBF_MAX_WIDTH_IN, FbfLamp, GammaConfig, LampCommand, LampPower,
     ManualExposure, ScanConfig, ScanSource, TPU_MAX_HEIGHT_IN, TPU_MAX_WIDTH_IN, V600Driver,
 };
 use esint_v600::tables::AFE_GAIN_LUT_X1000;
 use serde::Serialize;
-use v600_cli::EMBEDDED_FIRMWARE;
-use v600_cli::image::{ImageFormat, ImageSpec, StreamingImageWriter};
-use v600_cli::usbfs::{UsbfsTransport, discover_v600_devices, select_device};
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "v600",
+    name = "epson-v600-rs",
     version,
-    about = "Standalone driver & CLI for the Epson Perfection V600 Photo (GT-X820)",
-    long_about = "Single-binary Rust driver and CLI for the Epson Perfection V600 Photo (GT-X820, USB 04b8:013a).\n\
-                  Embeds esfwA1.bin and speaks 0x1B/0x1E USB Bulk directly via Linux usbdevfs — no SANE or libusb required."
+    about = "Epson Perfection V600 Photo (GT-X820) appliance server, desktop UI, and CLI",
+    long_about = "Single-binary Rust appliance server, desktop UI, and CLI for the Epson Perfection V600 Photo (GT-X820, USB 04b8:013a).\n\
+                  Embeds esfwA1.bin and ICC profiles, speaking 0x1B/0x1E USB Bulk directly via Linux usbdevfs — no SANE or libusb required."
 )]
 struct Cli {
     /// USB device selector: BUS:ADDR (e.g. 001:008) or /dev/bus/usb/BBB/DDD
@@ -55,6 +55,20 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Run the appliance HTTP server (serves the API and built web UI)
+    Server {
+        /// Path to the config file
+        #[arg(short, long, default_value = "/etc/epson-v600/config.toml")]
+        config: PathBuf,
+    },
+
+    /// Run the native desktop UI window
+    Ui {
+        /// Where the appliance is served
+        #[arg(long, default_value = "http://epson-v600")]
+        appliance: String,
+    },
+
     /// List connected Epson V600 (04b8:013a) USB devices
     List {
         /// Output machine-readable JSON
@@ -2139,6 +2153,18 @@ fn run() -> Result<ExitCode, String> {
         }
     }
 
+    match &cli.command {
+        Command::Server { config } => {
+            epson_v600_server::run(config.clone()).map_err(|e| e.to_string())?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Ui { appliance } => {
+            epson_v600_ui::run_native(appliance.clone()).map_err(|e| e.to_string())?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
+
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let flag = cancel.clone();
@@ -2148,6 +2174,7 @@ fn run() -> Result<ExitCode, String> {
     }
 
     match &cli.command {
+        Command::Server { .. } | Command::Ui { .. } => unreachable!(),
         Command::List { json } => {
             cmd_list(*json)?;
             Ok(ExitCode::SUCCESS)

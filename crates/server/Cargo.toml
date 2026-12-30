@@ -8,12 +8,11 @@ license.workspace = true
 chrono = { workspace = true }
 epson-v600 = { workspace = true }
 esint-v600 = { workspace = true }
-v600-cli = { workspace = true }
 axum = "0.8"
-clap = { workspace = true }
 jpeg-encoder = "0.7"
 mime_guess = "2"
 moxcms = "0.8"
+png = "0.18"
 serde = { workspace = true }
 serde_with = { workspace = true }
 thiserror = { workspace = true }

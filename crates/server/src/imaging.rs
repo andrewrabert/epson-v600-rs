@@ -11,13 +11,14 @@ use epson_v600::scanner::{
     ColorCorrection, ColorSpace, Depth, Format, GammaCorrection, Mode, ScanArea, ScanSettings, Source,
 };
 use moxcms::{ColorProfile, Layout, RenderingIntent, Transform16BitExecutor, TransformOptions};
-use v600_cli::image::{ImageFormat, ImageMetadata, ImageSpec, StreamingImageWriter};
 use zune_core::bit_depth::BitDepth as ZuneBitDepth;
 use zune_core::colorspace::{
     ColorCharacteristics, ColorPrimaries, ColorSpace as ZuneColorSpace, SingleColorPrimary,
 };
 use zune_core::options::EncoderOptions;
 use zune_jpegxl::JxlSimpleEncoder;
+
+use crate::image::{ImageFormat, ImageMetadata, ImageSpec, StreamingImageWriter};
 
 const ICC_REFLECTIVE: &[u8] = include_bytes!("../../../blobs/icc/color_correction/Reflective.icc");
 const ICC_TRANSPARENT: &[u8] = include_bytes!("../../../blobs/icc/color_correction/Transparent.icc");

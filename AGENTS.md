@@ -14,17 +14,18 @@ the UI it serves. A Rust and egui rewrite of scanservjs-epsonv600 (Vue UI, axum 
 - `crates/epson-v600`: the domain, shared by both ends and the only wire format between them.
     - `scanner`: `Source`, its `Bed`, `ScanArea`, the scanner's options, `ScanSettings`, `PaperSize`
     - `scan`: `ScanName`, `Scan`
-- `crates/server`: `epson-v600-server`, the appliance's HTTP server (axum).
+- `crates/server`: `epson-v600-server`, library crate for the appliance's HTTP server (axum), USB transport, and imaging.
     - `archive`: `Archive`, the scans on disk beside their thumbnails
-    - `scanner`: `Scanner`, native Rust USB driver over `v600-cli`/`esint-v600` (no subprocess)
+    - `scanner`: `Scanner`, native Rust USB driver over `esint-v600` + `usbfs` (no subprocess)
+    - `usbfs`, `image`: pure-Rust Linux `usbdevfs` bulk transport, embedded `esfwA1.bin` firmware, and streaming TIFF/PNG/PNM writers
     - `imaging`: pure-Rust gamma, embedded ICC color management (`moxcms`), thumbnails/previews, and TIFF/PNG/PPM/JPEG/JXL encoders
     - `api`: the routes under `/api/v1` and the web UI served beside them
-- `crates/ui`: `epson-v600-ui`, the egui UI, built for the browser (wasm, trunk) and the desktop.
+- `crates/ui`: `epson-v600-ui`, the egui UI library (`run_native` for `epson-v600-rs ui`) and wasm entry point (trunk).
     - `appliance`: `Appliance`, the typed edge to the server's API; answers arrive as `Reply`s
     - `scan_page`, `scans_page`: the pages; `app`: the window around them
 - `crates/esint-v600`: clean-room zero-dependency Rust driver and `libesintA1` C-ABI reimplementation (`cdylib` + `rlib`) speaking the scanner's `0x1B`/`0x1E` USB Bulk protocol directly.
-- `crates/v600-cli`: standalone single-binary Rust CLI (`v600`) with embedded `esfwA1.bin` firmware talking directly over Linux `usbdevfs` (no SANE or `libusb`).
-- `crates/v600-harness`: isolated differential test harness (`v600-harness`) and `VirtualV600` device emulator comparing Rust implementations against `blobs/libesintA1.so.2.0.1`.
+- `crates/v600-cli`: the single workspace binary (`epson-v600-rs`, only default workspace member) exposing `epson-v600-rs server`, `epson-v600-rs ui`, and direct hardware CLI commands (`scan`, `info`, `lamp`, `carriage`, `diag`, etc.).
+- `crates/v600-harness`: isolated differential test harness (`v600-harness`) and `VirtualV600` device emulator comparing Rust implementations against `blobs/libesintA1.so.2.0.1` (excluded from `default-members`).
 - `docs/spec`: reverse-engineered GT-X820 / Epson V600 protocol, timing, calibration, shading, and image-pipeline specification plus `tables.json`; `docs/LOG.md` records the RE engineering log.
 - `blobs/`: `esfwA1.bin` S1C33 device firmware, `icc/` scanner & color-space ICC profiles, and original `libesintA1.so.2.0.1` reference blob for differential testing.
 
