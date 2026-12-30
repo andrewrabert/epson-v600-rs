@@ -2,13 +2,14 @@
 //! (thumbnails and bed previews), and image format encoders (TIFF/BigTIFF, PNG, PPM,
 //! JPEG, and lossless JPEG XL).
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use epson_v600::scanner::{
-    ColorCorrection, ColorSpace, Depth, Format, GammaCorrection, Mode, ScanSettings, Source,
+    ColorCorrection, ColorSpace, Depth, Format, GammaCorrection, Mode, Rotation, ScanSettings, Source,
 };
 use moxcms::{ColorProfile, Layout, RenderingIntent, Transform16BitExecutor, TransformOptions};
 use zune_core::bit_depth::BitDepth as ZuneBitDepth;
@@ -32,6 +33,380 @@ pub const PREVIEW_MAX_SIDE: u32 = 1600;
 
 /// Maximum width or height of a scan's archive thumbnail JPEG.
 pub const THUMBNAIL_MAX_SIDE: u32 = 128;
+
+/// Uncompressed scan buffers larger than this spill to a temporary staging file during rotation.
+const ROTATE_IN_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
+
+/// Target memory budget per band pass when rotating from a disk-backed staging file.
+const ROTATE_DISK_BAND_BYTES: usize = 32 * 1024 * 1024;
+
+/// Output dimensions after applying `rotation` to a `width × height` image.
+pub fn rotated_dimensions(width: u32, height: u32, rotation: Rotation) -> (u32, u32) {
+    if rotation.swaps_axes() {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
+/// Number of encoded bytes per pixel produced by [`encode_mode_and_depth`].
+pub fn encoded_bytes_per_pixel(mode: Mode, depth: Depth) -> usize {
+    let channels = match mode {
+        Mode::Color => 3,
+        Mode::Gray | Mode::Binary => 1,
+    };
+    let bytes_per_sample = match depth {
+        Depth::Bits8 => 1,
+        Depth::Bits16 => 2,
+    };
+    channels * bytes_per_sample
+}
+
+/// Losslessly rotates a tightly packed `src_w × src_h` pixel buffer (`bpp` bytes per pixel)
+/// clockwise by `rotation`, returning `(dst_w, dst_h, dst_pixels)`.
+pub fn rotate_pixels(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    bpp: usize,
+    rotation: Rotation,
+) -> (u32, u32, Vec<u8>) {
+    let (dst_w, dst_h) = rotated_dimensions(src_w, src_h, rotation);
+    if rotation == Rotation::Deg0 {
+        return (dst_w, dst_h, src.to_vec());
+    }
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut dst = vec![0u8; dw * dh * bpp];
+    let mut row_buf = vec![0u8; dw * bpp];
+    for dy in 0..dh {
+        extract_rotated_row_from_slice(src, sw, sh, bpp, rotation, dy, &mut row_buf);
+        let off = dy * dw * bpp;
+        dst[off..off + dw * bpp].copy_from_slice(&row_buf);
+    }
+    (dst_w, dst_h, dst)
+}
+
+fn extract_rotated_row_from_slice(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    bpp: usize,
+    rotation: Rotation,
+    dy: usize,
+    out_row: &mut [u8],
+) {
+    match rotation {
+        Rotation::Deg0 => {
+            let off = dy * sw * bpp;
+            out_row.copy_from_slice(&src[off..off + sw * bpp]);
+        }
+        Rotation::Deg90 => {
+            let sx = dy;
+            for dx in 0..sh {
+                let sy = sh - 1 - dx;
+                let src_off = (sy * sw + sx) * bpp;
+                let dst_off = dx * bpp;
+                out_row[dst_off..dst_off + bpp].copy_from_slice(&src[src_off..src_off + bpp]);
+            }
+        }
+        Rotation::Deg180 => {
+            let sy = sh - 1 - dy;
+            for dx in 0..sw {
+                let sx = sw - 1 - dx;
+                let src_off = (sy * sw + sx) * bpp;
+                let dst_off = dx * bpp;
+                out_row[dst_off..dst_off + bpp].copy_from_slice(&src[src_off..src_off + bpp]);
+            }
+        }
+        Rotation::Deg270 => {
+            let sx = sw - 1 - dy;
+            for dx in 0..sh {
+                let sy = dx;
+                let src_off = (sy * sw + sx) * bpp;
+                let dst_off = dx * bpp;
+                out_row[dst_off..dst_off + bpp].copy_from_slice(&src[src_off..src_off + bpp]);
+            }
+        }
+    }
+}
+
+/// Removes a temporary raw pixel buffer on drop if still present.
+struct TempRawPath(PathBuf);
+
+impl Drop for TempRawPath {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Wraps [`ScanFileEncoder`] to apply lossless 90°/180°/270° rotation.
+///
+/// For `0°`, rows stream straight through with zero buffering. For non-zero rotations,
+/// rows are buffered in RAM up to 128 MiB and spilled to a temporary staging file above that.
+pub struct RotatingScanEncoder {
+    inner: RotatingScanEncoderInner,
+}
+
+enum RotatingScanEncoderInner {
+    Direct(ScanFileEncoder),
+    Memory {
+        encoder: ScanFileEncoder,
+        src_w: u32,
+        src_h: u32,
+        bpp: usize,
+        rotation: Rotation,
+        buf: Vec<u8>,
+    },
+    Disk {
+        encoder: ScanFileEncoder,
+        src_w: u32,
+        src_h: u32,
+        bpp: usize,
+        rotation: Rotation,
+        writer: BufWriter<File>,
+        temp_path: TempRawPath,
+    },
+}
+
+impl RotatingScanEncoder {
+    pub fn new(
+        encoder: ScanFileEncoder,
+        src_w: u32,
+        src_h: u32,
+        bpp: usize,
+        rotation: Rotation,
+        temp_raw_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::with_memory_limit(
+            encoder,
+            src_w,
+            src_h,
+            bpp,
+            rotation,
+            temp_raw_path,
+            ROTATE_IN_MEMORY_LIMIT,
+        )
+    }
+
+    fn with_memory_limit(
+        encoder: ScanFileEncoder,
+        src_w: u32,
+        src_h: u32,
+        bpp: usize,
+        rotation: Rotation,
+        temp_raw_path: Option<PathBuf>,
+        memory_limit: usize,
+    ) -> Result<Self, String> {
+        if rotation == Rotation::Deg0 {
+            return Ok(Self {
+                inner: RotatingScanEncoderInner::Direct(encoder),
+            });
+        }
+        let total_bytes = (src_w as usize)
+            .saturating_mul(src_h as usize)
+            .saturating_mul(bpp);
+        if total_bytes <= memory_limit {
+            Ok(Self {
+                inner: RotatingScanEncoderInner::Memory {
+                    encoder,
+                    src_w,
+                    src_h,
+                    bpp,
+                    rotation,
+                    buf: Vec::with_capacity(total_bytes),
+                },
+            })
+        } else {
+            let path = temp_raw_path
+                .ok_or_else(|| "missing staging path for large rotated scan buffer".to_string())?;
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("failed to create staging dir: {e}"))?;
+            }
+            let file = File::create(&path)
+                .map_err(|e| format!("failed to create temporary rotation buffer: {e}"))?;
+            Ok(Self {
+                inner: RotatingScanEncoderInner::Disk {
+                    encoder,
+                    src_w,
+                    src_h,
+                    bpp,
+                    rotation,
+                    writer: BufWriter::with_capacity(256 * 1024, file),
+                    temp_path: TempRawPath(path),
+                },
+            })
+        }
+    }
+
+    pub fn write_row(&mut self, row: &[u8]) -> Result<(), String> {
+        match &mut self.inner {
+            RotatingScanEncoderInner::Direct(enc) => enc.write_row(row),
+            RotatingScanEncoderInner::Memory { buf, .. } => {
+                buf.extend_from_slice(row);
+                Ok(())
+            }
+            RotatingScanEncoderInner::Disk { writer, .. } => writer
+                .write_all(row)
+                .map_err(|e| format!("failed to write temporary rotation buffer: {e}")),
+        }
+    }
+
+    /// Emits all rotated rows to the underlying encoder and finalizes the output file.
+    /// Returns `Ok(false)` if `is_cancelled()` becomes true mid-rotation.
+    pub fn finish(self, is_cancelled: impl Fn() -> bool) -> Result<bool, String> {
+        match self.inner {
+            RotatingScanEncoderInner::Direct(enc) => {
+                if is_cancelled() {
+                    return Ok(false);
+                }
+                enc.finish()?;
+                Ok(true)
+            }
+            RotatingScanEncoderInner::Memory {
+                mut encoder,
+                src_w,
+                src_h,
+                bpp,
+                rotation,
+                buf,
+            } => {
+                let sw = src_w as usize;
+                let sh = src_h as usize;
+                let expected = sw * sh * bpp;
+                if buf.len() != expected {
+                    return Err(format!(
+                        "incomplete scan buffer for rotation: got {} bytes, expected {expected}",
+                        buf.len()
+                    ));
+                }
+                let (dst_w, dst_h) = rotated_dimensions(src_w, src_h, rotation);
+                let mut out_row = vec![0u8; dst_w as usize * bpp];
+                for dy in 0..(dst_h as usize) {
+                    if (dy & 63) == 0 && is_cancelled() {
+                        return Ok(false);
+                    }
+                    extract_rotated_row_from_slice(&buf, sw, sh, bpp, rotation, dy, &mut out_row);
+                    encoder.write_row(&out_row)?;
+                }
+                if is_cancelled() {
+                    return Ok(false);
+                }
+                encoder.finish()?;
+                Ok(true)
+            }
+            RotatingScanEncoderInner::Disk {
+                mut encoder,
+                src_w,
+                src_h,
+                bpp,
+                rotation,
+                mut writer,
+                temp_path,
+            } => {
+                writer
+                    .flush()
+                    .map_err(|e| format!("failed to flush temporary rotation buffer: {e}"))?;
+                drop(writer);
+
+                let mut file = File::open(&temp_path.0)
+                    .map_err(|e| format!("failed to reopen temporary rotation buffer: {e}"))?;
+                let sw = src_w as usize;
+                let sh = src_h as usize;
+                let src_stride = (sw * bpp) as u64;
+
+                match rotation {
+                    Rotation::Deg0 => {}
+                    Rotation::Deg180 => {
+                        let mut src_row = vec![0u8; sw * bpp];
+                        let mut out_row = vec![0u8; sw * bpp];
+                        for dy in 0..sh {
+                            if (dy & 63) == 0 && is_cancelled() {
+                                return Ok(false);
+                            }
+                            let sy = sh - 1 - dy;
+                            file.seek(SeekFrom::Start(sy as u64 * src_stride))
+                                .and_then(|_| file.read_exact(&mut src_row))
+                                .map_err(|e| format!("failed reading temporary rotation buffer: {e}"))?;
+                            for dx in 0..sw {
+                                let sx = sw - 1 - dx;
+                                out_row[dx * bpp..(dx + 1) * bpp]
+                                    .copy_from_slice(&src_row[sx * bpp..(sx + 1) * bpp]);
+                            }
+                            encoder.write_row(&out_row)?;
+                        }
+                    }
+                    Rotation::Deg90 | Rotation::Deg270 => {
+                        let band_cols = (ROTATE_DISK_BAND_BYTES / (sh * bpp).max(1)).clamp(1, sw);
+                        let mut out_row = vec![0u8; sh * bpp];
+                        let mut dy_start = 0;
+                        while dy_start < sw {
+                            if is_cancelled() {
+                                return Ok(false);
+                            }
+                            let cols = band_cols.min(sw - dy_start);
+                            let col_start = match rotation {
+                                Rotation::Deg90 => dy_start,
+                                Rotation::Deg270 => sw - dy_start - cols,
+                                _ => unreachable!(),
+                            };
+                            let band_row_bytes = cols * bpp;
+                            let mut slab = vec![0u8; sh * band_row_bytes];
+                            for sy in 0..sh {
+                                if (sy & 63) == 0 && is_cancelled() {
+                                    return Ok(false);
+                                }
+                                let off = sy as u64 * src_stride + (col_start * bpp) as u64;
+                                file.seek(SeekFrom::Start(off))
+                                    .and_then(|_| {
+                                        file.read_exact(
+                                            &mut slab[sy * band_row_bytes..(sy + 1) * band_row_bytes],
+                                        )
+                                    })
+                                    .map_err(|e| format!("failed reading temporary rotation buffer: {e}"))?;
+                            }
+                            for k in 0..cols {
+                                if (k & 63) == 0 && is_cancelled() {
+                                    return Ok(false);
+                                }
+                                match rotation {
+                                    Rotation::Deg90 => {
+                                        let c = k;
+                                        for dx in 0..sh {
+                                            let sy = sh - 1 - dx;
+                                            let s = (sy * cols + c) * bpp;
+                                            out_row[dx * bpp..(dx + 1) * bpp]
+                                                .copy_from_slice(&slab[s..s + bpp]);
+                                        }
+                                    }
+                                    Rotation::Deg270 => {
+                                        let c = cols - 1 - k;
+                                        for dx in 0..sh {
+                                            let sy = dx;
+                                            let s = (sy * cols + c) * bpp;
+                                            out_row[dx * bpp..(dx + 1) * bpp]
+                                                .copy_from_slice(&slab[s..s + bpp]);
+                                        }
+                                    }
+                                    _ => unreachable!(),
+                                }
+                                encoder.write_row(&out_row)?;
+                            }
+                            dy_start += cols;
+                        }
+                    }
+                }
+                if is_cancelled() {
+                    return Ok(false);
+                }
+                encoder.finish()?;
+                Ok(true)
+            }
+        }
+    }
+}
 
 /// File extension (including leading dot) for a scan format.
 pub fn format_extension(format: Format) -> &'static str {
@@ -918,5 +1293,89 @@ mod tests {
         let up_full = up.finish_rgb8();
         assert_eq!(up_band0, up_full[..up_band0.len()]);
         assert_eq!(up_band1, up_full[up_band0.len()..]);
+    }
+
+    #[test]
+    fn rotate_pixels_exact_for_all_quarter_turns() {
+        // 3x2 image with distinct RGB pixels:
+        //   y=0: A(1,2,3)  B(4,5,6)  C(7,8,9)
+        //   y=1: D(10,11,12) E(13,14,15) F(16,17,18)
+        let src: Vec<u8> = (1..=18).collect();
+        let px = |i: u8| [i * 3 - 2, i * 3 - 1, i * 3];
+        let [a, b, c, d, e, f] = [px(1), px(2), px(3), px(4), px(5), px(6)];
+
+        let (w0, h0, r0) = rotate_pixels(&src, 3, 2, 3, Rotation::Deg0);
+        assert_eq!((w0, h0), (3, 2));
+        assert_eq!(r0, src);
+
+        // 90° CW: D A / E B / F C
+        let (w90, h90, r90) = rotate_pixels(&src, 3, 2, 3, Rotation::Deg90);
+        assert_eq!((w90, h90), (2, 3));
+        assert_eq!(r90, [d, a, e, b, f, c].concat());
+
+        // 180°: F E D / C B A
+        let (w180, h180, r180) = rotate_pixels(&src, 3, 2, 3, Rotation::Deg180);
+        assert_eq!((w180, h180), (3, 2));
+        assert_eq!(r180, [f, e, d, c, b, a].concat());
+
+        // 270° CW: C F / B E / A D
+        let (w270, h270, r270) = rotate_pixels(&src, 3, 2, 3, Rotation::Deg270);
+        assert_eq!((w270, h270), (2, 3));
+        assert_eq!(r270, [c, f, b, e, a, d].concat());
+    }
+
+    #[test]
+    fn rotating_scan_encoder_memory_and_disk_match_rotate_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let (src_w, src_h) = (5u32, 3u32);
+        let bpp = 3usize;
+        let src: Vec<u8> = (0..(src_w * src_h * bpp as u32) as u8).collect();
+        let now = Utc::now();
+
+        for rotation in [
+            Rotation::Deg0,
+            Rotation::Deg90,
+            Rotation::Deg180,
+            Rotation::Deg270,
+        ] {
+            let (expected_w, expected_h, expected_rgb) = rotate_pixels(&src, src_w, src_h, bpp, rotation);
+            let settings = ScanSettings {
+                mode: Mode::Color,
+                depth: Depth::Bits8,
+                format: Format::Ppm,
+                rotation,
+                ..ScanSettings::default()
+            };
+
+            // Test both in-memory (large limit) and disk-backed (limit = 0) paths.
+            for (tag, limit) in [("mem", usize::MAX), ("disk", 0usize)] {
+                let out_path = dir.path().join(format!("rot_{}_{tag}.ppm", rotation.degrees()));
+                let file = File::create(&out_path).unwrap();
+                let enc =
+                    ScanFileEncoder::new(file, &settings, expected_w, expected_h, 200, now, None).unwrap();
+                let raw_path = dir.path().join(format!("raw_{}_{tag}.tmp", rotation.degrees()));
+                let mut rot_enc = RotatingScanEncoder::with_memory_limit(
+                    enc,
+                    src_w,
+                    src_h,
+                    bpp,
+                    rotation,
+                    Some(raw_path.clone()),
+                    limit,
+                )
+                .unwrap();
+                for sy in 0..src_h as usize {
+                    let off = sy * src_w as usize * bpp;
+                    rot_enc.write_row(&src[off..off + src_w as usize * bpp]).unwrap();
+                }
+                assert!(rot_enc.finish(|| false).unwrap());
+                assert!(!raw_path.exists(), "temp raw file should be cleaned up");
+
+                let ppm = fs::read(&out_path).unwrap();
+                let header = format!("P6\n{expected_w} {expected_h}\n255\n");
+                assert!(ppm.starts_with(header.as_bytes()));
+                assert_eq!(&ppm[header.len()..], expected_rgb.as_slice());
+            }
+        }
     }
 }

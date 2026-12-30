@@ -23,8 +23,9 @@ use esint_v600::usb::UsbTransport;
 use crate::EMBEDDED_FIRMWARE;
 use crate::archive::Archive;
 use crate::imaging::{
-    ColorProcessor, JpegOptions, PREVIEW_MAX_SIDE, ScanFileEncoder, StreamingRgbResizer, THUMBNAIL_MAX_SIDE,
-    VerticalResampler, encode_jpeg_to_writer, encode_mode_and_depth, fit_within_dimensions, format_extension,
+    ColorProcessor, JpegOptions, PREVIEW_MAX_SIDE, RotatingScanEncoder, ScanFileEncoder, StreamingRgbResizer,
+    THUMBNAIL_MAX_SIDE, VerticalResampler, encode_jpeg_to_writer, encode_mode_and_depth,
+    encoded_bytes_per_pixel, fit_within_dimensions, format_extension, rotate_pixels, rotated_dimensions,
     unpack_u16_le,
 };
 use crate::usbfs::{UsbfsTransport, select_device};
@@ -516,6 +517,7 @@ impl Scanner {
                 id,
                 kind,
                 area: settings.area,
+                rotation: settings.rotation,
                 stage: PassStage::Preparing,
                 lines_done: 0,
                 total_lines,
@@ -756,14 +758,30 @@ fn execute_pass_blocking(
             let img_guard = staging_file(&scans_dir.join(".staging"), "scan")?;
             let thumb_guard = staging_file(&thumbnails_dir.join(".staging"), "thumb")?;
             let img_file = File::create(img_guard.path())?;
+            let (out_rot_w, out_rot_h) = rotated_dimensions(out_width, out_height, settings.rotation);
             let encoder = ScanFileEncoder::new(
                 img_file,
                 settings,
-                out_width,
-                out_height,
+                out_rot_w,
+                out_rot_h,
                 target_dpi,
                 now,
                 color.output_icc(),
+            )
+            .map_err(ScannerError::Driver)?;
+            let raw_temp_path = scans_dir.join(".staging").join(format!(
+                ".rot-{}-{}.tmp",
+                std::process::id(),
+                TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let bpp = encoded_bytes_per_pixel(settings.mode, settings.depth);
+            let encoder = RotatingScanEncoder::new(
+                encoder,
+                out_width,
+                out_height,
+                bpp,
+                settings.rotation,
+                Some(raw_temp_path),
             )
             .map_err(ScannerError::Driver)?;
             let thumb_resizer = StreamingRgbResizer::fit_within(out_width, out_height, THUMBNAIL_MAX_SIDE);
@@ -903,19 +921,25 @@ fn execute_pass_blocking(
         if updater.is_cancelled() {
             return Err(ScannerError::Cancelled);
         }
-        encoder.finish().map_err(ScannerError::Driver)?;
+        let completed = encoder
+            .finish(|| updater.is_cancelled())
+            .map_err(ScannerError::Driver)?;
+        if !completed {
+            return Err(ScannerError::Cancelled);
+        }
 
         let tw = thumb_resizer.dst_width();
         let th = thumb_resizer.dst_height();
         let thumb_rgb = thumb_resizer.finish_rgb8();
+        let (rot_tw, rot_th, rot_thumb_rgb) = rotate_pixels(&thumb_rgb, tw, th, 3, settings.rotation);
         {
             let thumb_file = File::create(thumb_guard.path())?;
             encode_jpeg_to_writer(
                 thumb_file,
-                &thumb_rgb,
+                &rot_thumb_rgb,
                 JpegOptions {
-                    width: tw,
-                    height: th,
+                    width: rot_tw,
+                    height: rot_th,
                     channels: 3,
                     quality: 85,
                     dpi: None,
@@ -943,7 +967,9 @@ fn execute_pass_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use epson_v600::scanner::{ColorCorrection, ColorSpace, Depth, Format, GammaCorrection, Mode, ScanArea};
+    use epson_v600::scanner::{
+        ColorCorrection, ColorSpace, Depth, Format, GammaCorrection, Mode, Rotation, ScanArea,
+    };
     use v600_harness::types::{ScanScenario, UsbTransport as HarnessUsb};
     use v600_harness::virtual_v600::VirtualV600;
 
@@ -999,6 +1025,7 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
+            rotation: Rotation::Deg0,
         };
 
         let name = scanner.scan(&settings, &archive).await.unwrap();
@@ -1064,6 +1091,7 @@ mod tests {
                 gamma_correction: GammaCorrection::Gamma2_2,
                 color_correction: ColorCorrection::Yes,
                 color_space,
+                rotation: Rotation::Deg0,
             };
             let name = scanner.scan(&settings, &archive).await.unwrap();
             assert!(name.as_str().ends_with(ext), "expected {ext}, got {name}");
@@ -1087,6 +1115,7 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::AdobeRgb1998,
+            rotation: Rotation::Deg0,
         };
 
         scanner.preview(&settings).await.unwrap();
@@ -1112,6 +1141,7 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
+            rotation: Rotation::Deg0,
         };
         scanner.preview(&settings).await.unwrap();
         assert!(scanner.preview_image().await.is_some());
@@ -1223,6 +1253,7 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
+            rotation: Rotation::Deg0,
         };
 
         let active = scanner.start_scan(settings, archive.clone()).unwrap();
@@ -1313,6 +1344,7 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
+            rotation: Rotation::Deg0,
         };
 
         // First run a preview to populate the stored bed preview.
@@ -1351,5 +1383,72 @@ mod tests {
         let name = scanner.scan(&settings, &archive).await.unwrap();
         assert_eq!(archive.scans().await.unwrap().len(), 1);
         assert_eq!(archive.scans().await.unwrap()[0].name, name);
+    }
+
+    #[tokio::test]
+    async fn rotated_scan_swaps_output_and_thumbnail_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = test_archive(&dir);
+        let scanner = mock_scanner(false, true);
+        // 12 mm wide × 6 mm tall -> at 200 dpi: 94×47 raw, rotated 90° CW -> 47×94 output.
+        let settings = ScanSettings {
+            area: ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 12.0, 6.0),
+            mode: Mode::Color,
+            depth: Depth::Bits8,
+            resolution: Resolution::Dpi200,
+            format: Format::Ppm,
+            gamma_correction: GammaCorrection::Gamma2_2,
+            color_correction: ColorCorrection::Yes,
+            color_space: ColorSpace::SrgbIec61966,
+            rotation: Rotation::Deg90,
+        };
+
+        let name = scanner.scan(&settings, &archive).await.unwrap();
+        let ppm = fs::read(archive.scans_dir().join(name.as_str())).unwrap();
+        let header_end = ppm
+            .iter()
+            .enumerate()
+            .filter(|&(_, &b)| b == b'\n')
+            .nth(2)
+            .unwrap()
+            .0;
+        let header = std::str::from_utf8(&ppm[..header_end]).unwrap();
+        let dims: Vec<u32> = header
+            .lines()
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        assert!(
+            dims[1] > dims[0],
+            "90° rotated 12×6mm scan should be taller than wide, got {dims:?}"
+        );
+
+        // Verify the archive thumbnail JPEG was also rotated (height > width).
+        let thumb_bytes = archive.thumbnail(&name).await.unwrap();
+        let (tw, th) = jpeg_dimensions(&thumb_bytes).expect("valid thumbnail JPEG");
+        assert!(
+            th > tw,
+            "90° rotated thumbnail should be taller than wide, got {tw}×{th}"
+        );
+    }
+
+    fn jpeg_dimensions(bytes: &[u8]) -> Option<(u16, u16)> {
+        let mut i = 2;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xFF {
+                return None;
+            }
+            let marker = bytes[i + 1];
+            let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+            if matches!(marker, 0xC0..=0xC2) {
+                let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]);
+                let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]);
+                return Some((w, h));
+            }
+            i += 2 + len;
+        }
+        None
     }
 }

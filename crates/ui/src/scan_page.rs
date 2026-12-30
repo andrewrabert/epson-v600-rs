@@ -6,7 +6,7 @@ use eframe::egui::{
     self, Color32, ColorImage, CursorIcon, Key, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
     pos2, vec2,
 };
-use epson_v600::scanner::{ActivePass, PassStage, PreviewStrip, ScanArea, ScanSettings, Source};
+use epson_v600::scanner::{ActivePass, PassStage, PreviewStrip, Rotation, ScanArea, ScanSettings, Source};
 use strum::VariantArray;
 
 use crate::appliance::{Appliance, Preview};
@@ -19,8 +19,7 @@ const FIT_PADDING: f32 = 12.0;
 
 struct StoredPreview {
     area: ScanArea,
-    uri: String,
-    bytes: egui::load::Bytes,
+    texture: Option<egui::TextureHandle>,
 }
 
 struct LivePreviewTexture {
@@ -44,8 +43,8 @@ struct ViewTransform {
     zoom: f32,
     /// Pan offset in screen points from the centered fitted scope.
     pan: Vec2,
-    /// Scope rendered in the previous frame, used to reset zoom/pan when the scope changes.
-    last_scope: Option<ScanArea>,
+    /// Scope and rotation rendered in the previous frame, used to reset zoom/pan on changes.
+    last_view: Option<(ScanArea, Rotation)>,
 }
 
 impl Default for ViewTransform {
@@ -53,7 +52,7 @@ impl Default for ViewTransform {
         Self {
             zoom: MIN_ZOOM,
             pan: Vec2::ZERO,
-            last_scope: None,
+            last_view: None,
         }
     }
 }
@@ -68,10 +67,13 @@ impl ViewTransform {
         self.zoom > MIN_ZOOM + 1e-3 || self.pan.length_sq() > 0.25
     }
 
-    fn sync_scope(&mut self, scope: ScanArea) {
-        if self.last_scope.is_none_or(|prev| !areas_approx_eq(prev, scope)) {
+    fn sync_view(&mut self, scope: ScanArea, rotation: Rotation) {
+        if self
+            .last_view
+            .is_none_or(|(prev_scope, prev_rot)| prev_rot != rotation || !areas_approx_eq(prev_scope, scope))
+        {
             self.reset();
-            self.last_scope = Some(scope);
+            self.last_view = Some((scope, rotation));
         }
     }
 
@@ -87,21 +89,24 @@ impl ViewTransform {
         self.zoom = new_zoom;
     }
 
-    fn clamp_pan(&mut self, scope: ScanArea, viewport: Rect) {
-        let base_px_per_mm = fit_px_per_mm(scope, viewport);
-        let scope_size = vec2(scope.width() as f32, scope.height() as f32) * (base_px_per_mm * self.zoom);
+    fn clamp_pan(&mut self, scope: ScanArea, rotation: Rotation, viewport: Rect) {
+        let base_px_per_mm = fit_px_per_mm(scope, rotation, viewport);
+        let (view_w, view_h) = oriented_size_mm(scope, rotation);
+        let scope_size = vec2(view_w as f32, view_h as f32) * (base_px_per_mm * self.zoom);
         let max_pan_x = ((scope_size.x + 2.0 * FIT_PADDING - viewport.width()) * 0.5).max(0.0);
         let max_pan_y = ((scope_size.y + 2.0 * FIT_PADDING - viewport.height()) * 0.5).max(0.0);
         self.pan.x = self.pan.x.clamp(-max_pan_x, max_pan_x);
         self.pan.y = self.pan.y.clamp(-max_pan_y, max_pan_y);
     }
 
-    fn mapping(&self, scope: ScanArea, viewport: Rect) -> ViewportMapping {
-        let px_per_mm = fit_px_per_mm(scope, viewport) * self.zoom;
-        let scope_size = vec2(scope.width() as f32, scope.height() as f32) * px_per_mm;
+    fn mapping(&self, scope: ScanArea, rotation: Rotation, viewport: Rect) -> ViewportMapping {
+        let px_per_mm = fit_px_per_mm(scope, rotation, viewport) * self.zoom;
+        let (view_w, view_h) = oriented_size_mm(scope, rotation);
+        let scope_size = vec2(view_w as f32, view_h as f32) * px_per_mm;
         let scope_rect = Rect::from_center_size(viewport.center() + self.pan, scope_size);
         ViewportMapping {
             scope,
+            rotation,
             scope_rect,
             px_per_mm,
         }
@@ -111,35 +116,93 @@ impl ViewTransform {
 #[derive(Clone, Copy)]
 struct ViewportMapping {
     scope: ScanArea,
+    rotation: Rotation,
     scope_rect: Rect,
     px_per_mm: f32,
 }
 
 impl ViewportMapping {
-    fn area_to_screen(&self, area: ScanArea) -> Rect {
-        let min = self.scope_rect.min
-            + vec2(
-                (area.left() - self.scope.left()) as f32,
-                (area.top() - self.scope.top()) as f32,
-            ) * self.px_per_mm;
-        let size = vec2(area.width() as f32, area.height() as f32) * self.px_per_mm;
-        Rect::from_min_size(min, size)
+    /// Maps a point in physical bed coordinates `(bx, by)` (mm) to screen coordinates.
+    fn bed_mm_to_screen(&self, bx: f64, by: f64) -> Pos2 {
+        let lx = bx - self.scope.left();
+        let ly = by - self.scope.top();
+        let (sw, sh) = (self.scope.width(), self.scope.height());
+        let (vx, vy) = match self.rotation {
+            Rotation::Deg0 => (lx, ly),
+            Rotation::Deg90 => (sh - ly, lx),
+            Rotation::Deg180 => (sw - lx, sh - ly),
+            Rotation::Deg270 => (ly, sw - lx),
+        };
+        self.scope_rect.min + vec2(vx as f32, vy as f32) * self.px_per_mm
     }
 
+    /// Maps an axis-aligned rectangle in physical bed coordinates (mm) to screen coordinates.
+    fn bed_rect_to_screen(&self, left: f64, top: f64, right: f64, bottom: f64) -> Rect {
+        Rect::from_two_pos(
+            self.bed_mm_to_screen(left, top),
+            self.bed_mm_to_screen(right, bottom),
+        )
+    }
+
+    fn area_to_screen(&self, area: ScanArea) -> Rect {
+        self.bed_rect_to_screen(
+            area.left(),
+            area.top(),
+            area.left() + area.width(),
+            area.top() + area.height(),
+        )
+    }
+
+    /// Maps a screen coordinate back to physical bed coordinates `(bx, by)` (mm).
     fn screen_to_bed_mm(&self, pos: Pos2) -> (f64, f64) {
         let rel = (pos - self.scope_rect.min) / self.px_per_mm;
-        (
-            self.scope.left() + f64::from(rel.x),
-            self.scope.top() + f64::from(rel.y),
-        )
+        let (vx, vy) = (f64::from(rel.x), f64::from(rel.y));
+        let (sw, sh) = (self.scope.width(), self.scope.height());
+        let (lx, ly) = match self.rotation {
+            Rotation::Deg0 => (vx, vy),
+            Rotation::Deg90 => (vy, sh - vx),
+            Rotation::Deg180 => (sw - vx, sh - vy),
+            Rotation::Deg270 => (sw - vy, vx),
+        };
+        (self.scope.left() + lx, self.scope.top() + ly)
+    }
+
+    /// Converts a screen-space drag delta (points) into a physical bed delta `(dx, dy)` (mm).
+    fn screen_delta_to_bed_mm(&self, delta: Vec2) -> (f64, f64) {
+        let dv = delta / self.px_per_mm;
+        let (dx, dy) = (f64::from(dv.x), f64::from(dv.y));
+        match self.rotation {
+            Rotation::Deg0 => (dx, dy),
+            Rotation::Deg90 => (dy, -dx),
+            Rotation::Deg180 => (-dx, -dy),
+            Rotation::Deg270 => (-dy, dx),
+        }
+    }
+
+    /// Maps a screen-space handle pull direction `(pull_x, pull_y)` into which physical bed edges it pulls.
+    fn screen_pull_to_bed_pull(&self, pull_x: i32, pull_y: i32) -> (i32, i32) {
+        match self.rotation {
+            Rotation::Deg0 => (pull_x, pull_y),
+            Rotation::Deg90 => (pull_y, -pull_x),
+            Rotation::Deg180 => (-pull_x, -pull_y),
+            Rotation::Deg270 => (-pull_y, pull_x),
+        }
     }
 }
 
-fn fit_px_per_mm(scope: ScanArea, viewport: Rect) -> f32 {
+fn oriented_size_mm(area: ScanArea, rotation: Rotation) -> (f64, f64) {
+    if rotation.swaps_axes() {
+        (area.height(), area.width())
+    } else {
+        (area.width(), area.height())
+    }
+}
+
+fn fit_px_per_mm(scope: ScanArea, rotation: Rotation, viewport: Rect) -> f32 {
     let inner_w = (viewport.width() - 2.0 * FIT_PADDING).max(1.0);
     let inner_h = (viewport.height() - 2.0 * FIT_PADDING).max(1.0);
-    (inner_w / scope.width().max(ScanArea::MIN_SIDE) as f32)
-        .min(inner_h / scope.height().max(ScanArea::MIN_SIDE) as f32)
+    let (view_w, view_h) = oriented_size_mm(scope, rotation);
+    (inner_w / view_w.max(ScanArea::MIN_SIDE) as f32).min(inner_h / view_h.max(ScanArea::MIN_SIDE) as f32)
 }
 
 fn areas_approx_eq(a: ScanArea, b: ScanArea) -> bool {
@@ -151,9 +214,49 @@ fn areas_approx_eq(a: ScanArea, b: ScanArea) -> bool {
         && (a.height() - b.height()).abs() < EPS
 }
 
+fn paint_rotated_texture(
+    painter: &egui::Painter,
+    texture_id: egui::TextureId,
+    rect: Rect,
+    uv: Rect,
+    rotation: Rotation,
+) {
+    let (uv_lt, uv_rt, uv_lb, uv_rb) = match rotation {
+        Rotation::Deg0 => (uv.left_top(), uv.right_top(), uv.left_bottom(), uv.right_bottom()),
+        Rotation::Deg90 => (uv.left_bottom(), uv.left_top(), uv.right_bottom(), uv.right_top()),
+        Rotation::Deg180 => (uv.right_bottom(), uv.left_bottom(), uv.right_top(), uv.left_top()),
+        Rotation::Deg270 => (uv.right_top(), uv.right_bottom(), uv.left_top(), uv.left_bottom()),
+    };
+    let mut mesh = egui::Mesh::with_texture(texture_id);
+    mesh.indices.extend_from_slice(&[0, 1, 2, 2, 1, 3]);
+    mesh.vertices.extend_from_slice(&[
+        egui::epaint::Vertex {
+            pos: rect.left_top(),
+            uv: uv_lt,
+            color: Color32::WHITE,
+        },
+        egui::epaint::Vertex {
+            pos: rect.right_top(),
+            uv: uv_rt,
+            color: Color32::WHITE,
+        },
+        egui::epaint::Vertex {
+            pos: rect.left_bottom(),
+            uv: uv_lb,
+            color: Color32::WHITE,
+        },
+        egui::epaint::Vertex {
+            pos: rect.right_bottom(),
+            uv: uv_rb,
+            color: Color32::WHITE,
+        },
+    ]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 pub struct ScanPage {
     pub settings: ScanSettings,
-    /// The appliance's stored preview of the last scanned/previewed area.
+    /// The appliance's stored preview of the last scanned/previewed area (in bed orientation).
     preview: Option<StoredPreview>,
     preview_seq: u64,
     /// Single GPU texture patched incrementally via `set_partial` as preview strips arrive.
@@ -175,20 +278,30 @@ impl ScanPage {
     /// Shows this preview from now on, or the bare bed.
     pub fn show_preview(&mut self, ctx: &egui::Context, preview: Option<Preview>) {
         let old_area = self.preview.as_ref().map(|p| p.area);
-        if let Some(old) = self.preview.take() {
-            ctx.forget_image(&old.uri);
-        }
         self.preview_seq += 1;
-        let uri = format!("bytes://bed-preview-{}.jpg", self.preview_seq);
         let new_area = preview.as_ref().map(|p| p.area);
-        self.preview = preview.map(|preview| StoredPreview {
-            area: preview.area,
-            uri,
-            bytes: egui::load::Bytes::from(preview.jpeg),
+        self.preview = preview.and_then(|preview| {
+            let decoded =
+                image::load_from_memory_with_format(&preview.jpeg, image::ImageFormat::Jpeg).ok()?;
+            let rgb = decoded.to_rgb8();
+            let (w, h) = rgb.dimensions();
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let image = ColorImage::from_rgb([w as usize, h as usize], rgb.as_raw());
+            let texture = ctx.load_texture(
+                format!("bed-preview-{}", self.preview_seq),
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            Some(StoredPreview {
+                area: preview.area,
+                texture: Some(texture),
+            })
         });
         if old_area != new_area {
             self.view.reset();
-            self.view.last_scope = None;
+            self.view.last_view = None;
         }
     }
 
@@ -273,6 +386,10 @@ impl ScanPage {
         ScanArea::whole(area.source())
     }
 
+    fn active_rotation(&self, active_pass: Option<&ActivePass>) -> Rotation {
+        active_pass.map_or(self.settings.rotation, |p| p.rotation)
+    }
+
     fn reset_crop(&mut self) {
         let source = self.settings.area.source();
         self.settings.area = ScanArea::whole(source);
@@ -290,8 +407,9 @@ impl ScanPage {
             let zoom_action = self.toolbar_ui(ui, active_pass);
             ui.separator();
             let scope = self.viewport_scope(active_pass);
-            self.view.sync_scope(scope);
-            self.bed_ui(ui, scope, active_pass, zoom_action);
+            let rotation = self.active_rotation(active_pass);
+            self.view.sync_view(scope, rotation);
+            self.bed_ui(ui, scope, rotation, active_pass, zoom_action);
         });
     }
 
@@ -318,6 +436,7 @@ impl ScanPage {
                 option_ui(ui, "Resolution", &mut self.settings.resolution);
                 option_ui(ui, "Mode", &mut self.settings.mode);
                 option_ui(ui, "Format", &mut self.settings.format);
+                option_ui(ui, "Rotation", &mut self.settings.rotation);
             });
 
             ui.add_space(8.0);
@@ -392,13 +511,15 @@ impl ScanPage {
     fn toolbar_ui(&mut self, ui: &mut egui::Ui, active_pass: Option<&ActivePass>) -> Option<ZoomAction> {
         let busy = active_pass.is_some();
         let displayed = active_pass.map_or(self.settings.area, |p| p.area);
+        let rotation = self.active_rotation(active_pass);
+        let (view_w, view_h) = oriented_size_mm(displayed, rotation);
         let cropped = !displayed.is_whole();
-        let compact = ui.available_width() < 460.0;
+        let compact = ui.available_width() < 560.0;
         let mut action = None;
 
         ui.horizontal(|ui| {
             if cropped {
-                let dims = format!("{:.1} × {:.1} mm", displayed.width(), displayed.height());
+                let dims = format!("{view_w:.1} × {view_h:.1} mm");
                 let label = if compact { dims } else { format!("Cropped: {dims}") };
                 ui.strong(label);
 
@@ -417,22 +538,14 @@ impl ScanPage {
                         if compact {
                             "Full bed".to_owned()
                         } else {
-                            format!(
-                                "Full bed ({:.1} × {:.1} mm)",
-                                displayed.width(),
-                                displayed.height()
-                            )
+                            format!("Full bed ({view_w:.1} × {view_h:.1} mm)")
                         }
                     }
                     Source::TransparencyUnit => {
                         if compact {
                             "Full TPU".to_owned()
                         } else {
-                            format!(
-                                "Full Transparency Unit ({:.1} × {:.1} mm)",
-                                displayed.width(),
-                                displayed.height()
-                            )
+                            format!("Full Transparency Unit ({view_w:.1} × {view_h:.1} mm)")
                         }
                     }
                 };
@@ -469,6 +582,33 @@ impl ScanPage {
                 {
                     action = Some(ZoomAction::ZoomOut);
                 }
+
+                ui.separator();
+
+                if ui
+                    .add_enabled(!busy, egui::Button::new("↻"))
+                    .on_hover_text("Rotate 90° clockwise")
+                    .clicked()
+                {
+                    self.settings.rotation = self.settings.rotation.cw();
+                }
+                if ui
+                    .add_enabled(
+                        !busy && rotation != Rotation::Deg0,
+                        egui::Button::new(rotation.to_string()).min_size(vec2(40.0, 0.0)),
+                    )
+                    .on_hover_text("Click to reset rotation to 0°")
+                    .clicked()
+                {
+                    self.settings.rotation = Rotation::Deg0;
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new("↺"))
+                    .on_hover_text("Rotate 90° counter-clockwise")
+                    .clicked()
+                {
+                    self.settings.rotation = self.settings.rotation.ccw();
+                }
             });
         });
 
@@ -476,11 +616,12 @@ impl ScanPage {
     }
 
     /// Draws the active viewport scope (either the cropped pass/preview region or the full bed)
-    /// with zoom/pan controls and interactive crop handles.
+    /// rotated by `rotation`, with zoom/pan controls and interactive crop handles.
     fn bed_ui(
         &mut self,
         ui: &mut egui::Ui,
         scope: ScanArea,
+        rotation: Rotation,
         active_pass: Option<&ActivePass>,
         zoom_action: Option<ZoomAction>,
     ) {
@@ -523,14 +664,14 @@ impl ScanPage {
             }
         }
 
-        self.view.clamp_pan(scope, viewport);
-        let mut mapping = self.view.mapping(scope, viewport);
+        self.view.clamp_pan(scope, rotation, viewport);
+        let mut mapping = self.view.mapping(scope, rotation, viewport);
 
         if let Some(active) = active_pass {
             if self.view.zoom > MIN_ZOOM && viewport_response.dragged() {
                 self.view.pan += viewport_response.drag_delta();
-                self.view.clamp_pan(scope, viewport);
-                mapping = self.view.mapping(scope, viewport);
+                self.view.clamp_pan(scope, rotation, viewport);
+                mapping = self.view.mapping(scope, rotation, viewport);
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             } else if self.view.zoom > MIN_ZOOM && viewport_response.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
@@ -544,8 +685,8 @@ impl ScanPage {
                 } else {
                     self.view.zoom_at(DOUBLE_CLICK_ZOOM, focus, viewport);
                 }
-                self.view.clamp_pan(scope, viewport);
-                mapping = self.view.mapping(scope, viewport);
+                self.view.clamp_pan(scope, rotation, viewport);
+                mapping = self.view.mapping(scope, rotation, viewport);
             }
 
             let canvas_painter = ui.painter().with_clip_rect(viewport);
@@ -562,12 +703,15 @@ impl ScanPage {
             if let Some(live) = live
                 && revealed_fraction > 0.0
             {
-                let revealed = Rect::from_min_size(
-                    shown.min,
-                    vec2(shown.width(), (shown.height() * revealed_fraction).max(1.0)),
+                let revealed_bottom = active.area.top() + active.area.height() * f64::from(revealed_fraction);
+                let revealed = mapping.bed_rect_to_screen(
+                    active.area.left(),
+                    active.area.top(),
+                    active.area.left() + active.area.width(),
+                    revealed_bottom,
                 );
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, revealed_fraction));
-                canvas_painter.image(live.texture.id(), revealed, uv, Color32::WHITE);
+                paint_rotated_texture(&canvas_painter, live.texture.id(), revealed, uv, rotation);
             }
 
             // Lightly shade the portion of the active area not yet scanned and draw the scan-head line.
@@ -575,9 +719,14 @@ impl ScanPage {
                 PassStage::Saving => 1.0,
                 _ => active.progress().max(revealed_fraction).clamp(0.0, 1.0),
             };
-            let head_y = shown.min.y + shown.height() * head_fraction;
+            let head_bed_y = active.area.top() + active.area.height() * f64::from(head_fraction);
             if head_fraction < 1.0 {
-                let unscanned = Rect::from_min_max(pos2(shown.min.x, head_y), shown.max);
+                let unscanned = mapping.bed_rect_to_screen(
+                    active.area.left(),
+                    head_bed_y,
+                    active.area.left() + active.area.width(),
+                    active.area.top() + active.area.height(),
+                );
                 canvas_painter.rect_filled(unscanned, 0.0, Color32::from_black_alpha(80));
             }
             let accent = if active.stage == PassStage::Cancelling {
@@ -586,10 +735,9 @@ impl ScanPage {
                 Color32::from_rgb(66, 165, 245)
             };
             if head_fraction > 0.0 && head_fraction < 1.0 {
-                canvas_painter.line_segment(
-                    [pos2(shown.min.x, head_y), pos2(shown.max.x, head_y)],
-                    Stroke::new(2.0, accent),
-                );
+                let head_a = mapping.bed_mm_to_screen(active.area.left(), head_bed_y);
+                let head_b = mapping.bed_mm_to_screen(active.area.left() + active.area.width(), head_bed_y);
+                canvas_painter.line_segment([head_a, head_b], Stroke::new(2.0, accent));
             }
             canvas_painter.rect_stroke(shown, 0.0, Stroke::new(1.5, accent), StrokeKind::Inside);
             return;
@@ -606,7 +754,7 @@ impl ScanPage {
             });
         let force_pan = space_pan || aux_pan;
 
-        // A handle on each edge and corner: which way it pulls the area's left or right, top or bottom.
+        // A handle on each screen edge and corner: which way it pulls on screen.
         let pulls = [
             (-1, -1),
             (0, -1),
@@ -632,11 +780,11 @@ impl ScanPage {
                         handle_or_area_active = true;
                     }
                     if middle.dragged_by(PointerButton::Primary) {
-                        let moved = middle.drag_delta() / mapping.px_per_mm;
+                        let (dx, dy) = mapping.screen_delta_to_bed_mm(middle.drag_delta());
                         let max_left = (scope.left() + scope.width() - area.width()).max(scope.left());
                         let max_top = (scope.top() + scope.height() - area.height()).max(scope.top());
-                        let left = (area.left() + f64::from(moved.x)).clamp(scope.left(), max_left);
-                        let top = (area.top() + f64::from(moved.y)).clamp(scope.top(), max_top);
+                        let left = (area.left() + dx).clamp(scope.left(), max_left);
+                        let top = (area.top() + dy).clamp(scope.top(), max_top);
                         area = ScanArea::clamped(source, left, top, area.width(), area.height());
                     }
                 }
@@ -679,14 +827,15 @@ impl ScanPage {
                     let (px, py) = mapping.screen_to_bed_mm(pointer);
                     let x = (px * 10.0).round() / 10.0;
                     let y = (py * 10.0).round() / 10.0;
+                    let (bed_pull_x, bed_pull_y) = mapping.screen_pull_to_bed_pull(pull_x, pull_y);
                     let (mut left, mut right) = (area.left(), area.left() + area.width());
                     let (mut top, mut bottom) = (area.top(), area.top() + area.height());
-                    match pull_x {
+                    match bed_pull_x {
                         -1 => left = x.clamp(scope_left, right - ScanArea::MIN_SIDE),
                         1 => right = x.clamp(left + ScanArea::MIN_SIDE, scope_right),
                         _ => {}
                     }
-                    match pull_y {
+                    match bed_pull_y {
                         -1 => top = y.clamp(scope_top, bottom - ScanArea::MIN_SIDE),
                         1 => bottom = y.clamp(top + ScanArea::MIN_SIDE, scope_bottom),
                         _ => {}
@@ -707,8 +856,8 @@ impl ScanPage {
             };
             if panning {
                 self.view.pan += viewport_response.drag_delta();
-                self.view.clamp_pan(scope, viewport);
-                mapping = self.view.mapping(scope, viewport);
+                self.view.clamp_pan(scope, rotation, viewport);
+                mapping = self.view.mapping(scope, rotation, viewport);
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
             } else if viewport_response.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::Grab);
@@ -724,8 +873,8 @@ impl ScanPage {
             } else {
                 self.view.zoom_at(DOUBLE_CLICK_ZOOM, focus, viewport);
             }
-            self.view.clamp_pan(scope, viewport);
-            mapping = self.view.mapping(scope, viewport);
+            self.view.clamp_pan(scope, rotation, viewport);
+            mapping = self.view.mapping(scope, rotation, viewport);
         }
 
         // Paint backdrop, stored preview, dimmed outside-crop area, outline, and handles
@@ -775,8 +924,8 @@ impl ScanPage {
         }
     }
 
-    /// Paints the stored preview clipped strictly to `scope_rect` within `viewport` so
-    /// out-of-scope parts of an earlier full-bed preview never appear around a cropped pass.
+    /// Paints the stored preview rotated and clipped strictly to `scope_rect` within `viewport`
+    /// so out-of-scope parts of an earlier full-bed preview never appear around a cropped pass.
     fn paint_stored_preview(
         &self,
         ui: &mut egui::Ui,
@@ -786,15 +935,14 @@ impl ScanPage {
     ) {
         if let Some(preview) = &self.preview
             && preview.area.source() == scope.source()
+            && let Some(texture) = &preview.texture
         {
             let preview_rect = mapping.area_to_screen(preview.area);
             let scope_clip = viewport.intersect(mapping.scope_rect);
             if scope_clip.is_positive() {
-                ui.scope_builder(egui::UiBuilder::new().max_rect(viewport), |ui| {
-                    ui.set_clip_rect(scope_clip);
-                    egui::Image::from_bytes(preview.uri.clone(), preview.bytes.clone())
-                        .paint_at(ui, preview_rect);
-                });
+                let painter = ui.painter().with_clip_rect(scope_clip);
+                let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                paint_rotated_texture(&painter, texture.id(), preview_rect, full_uv, mapping.rotation);
             }
         }
     }
@@ -824,11 +972,7 @@ mod tests {
             area: settings_area,
             ..ScanSettings::default()
         });
-        page.preview = preview_area.map(|area| StoredPreview {
-            area,
-            uri: "bytes://test.jpg".to_owned(),
-            bytes: egui::load::Bytes::from(Vec::new()),
-        });
+        page.preview = preview_area.map(|area| StoredPreview { area, texture: None });
         page
     }
 
@@ -841,6 +985,7 @@ mod tests {
             id: 1,
             kind: PassKind::Scan,
             area: crop,
+            rotation: Rotation::Deg90,
             stage: PassStage::Scanning,
             lines_done: 10,
             total_lines: 100,
@@ -848,6 +993,7 @@ mod tests {
             preview_height: 600,
         };
         assert_eq!(page.viewport_scope(Some(&active)), crop);
+        assert_eq!(page.active_rotation(Some(&active)), Rotation::Deg90);
     }
 
     #[test]
@@ -884,19 +1030,21 @@ mod tests {
         let scope = ScanArea::clamped(Source::Flatbed, 40.0, 60.0, 100.0, 150.0);
         let focus = pos2(680.0, 260.0);
 
-        let mut view = ViewTransform::default();
-        let before = view.mapping(scope, viewport).screen_to_bed_mm(focus);
+        for &rotation in Rotation::VARIANTS {
+            let mut view = ViewTransform::default();
+            let before = view.mapping(scope, rotation, viewport).screen_to_bed_mm(focus);
 
-        view.zoom_at(2.5, focus, viewport);
-        let after = view.mapping(scope, viewport).screen_to_bed_mm(focus);
-        assert!((before.0 - after.0).abs() < 1e-3);
-        assert!((before.1 - after.1).abs() < 1e-3);
+            view.zoom_at(2.5, focus, viewport);
+            let after = view.mapping(scope, rotation, viewport).screen_to_bed_mm(focus);
+            assert!((before.0 - after.0).abs() < 1e-3);
+            assert!((before.1 - after.1).abs() < 1e-3);
 
-        // At 1.0x fit zoom, pan is always clamped back to zero.
-        view.zoom_at(0.1, focus, viewport);
-        assert_eq!(view.zoom, MIN_ZOOM);
-        view.clamp_pan(scope, viewport);
-        assert_eq!(view.pan, Vec2::ZERO);
+            // At 1.0x fit zoom, pan is always clamped back to zero.
+            view.zoom_at(0.1, focus, viewport);
+            assert_eq!(view.zoom, MIN_ZOOM);
+            view.clamp_pan(scope, rotation, viewport);
+            assert_eq!(view.pan, Vec2::ZERO);
+        }
     }
 
     #[test]
@@ -906,10 +1054,107 @@ mod tests {
         let crop = ScanArea::clamped(Source::Flatbed, 40.0, 60.0, 36.0, 24.0);
         let view = ViewTransform::default();
 
-        let on_full = view.mapping(full, viewport).area_to_screen(crop);
-        let on_crop = view.mapping(crop, viewport).area_to_screen(crop);
+        let on_full = view.mapping(full, Rotation::Deg0, viewport).area_to_screen(crop);
+        let on_crop = view.mapping(crop, Rotation::Deg0, viewport).area_to_screen(crop);
 
         assert!(on_crop.width() > on_full.width() * 5.0);
         assert!(on_crop.height() > on_full.height() * 5.0);
+    }
+
+    #[test]
+    fn rotated_mapping_roundtrips_corners_deltas_and_handles() {
+        let viewport = Rect::from_min_size(pos2(100.0, 50.0), vec2(900.0, 600.0));
+        let scope = ScanArea::clamped(Source::Flatbed, 20.0, 30.0, 100.0, 160.0);
+        let view = ViewTransform::default();
+
+        for &rotation in Rotation::VARIANTS {
+            let m = view.mapping(scope, rotation, viewport);
+
+            // Roundtrip bed -> screen -> bed for an interior point.
+            let pt = (55.0, 110.0);
+            let screen = m.bed_mm_to_screen(pt.0, pt.1);
+            let back = m.screen_to_bed_mm(screen);
+            assert!((back.0 - pt.0).abs() < 1e-3);
+            assert!((back.1 - pt.1).abs() < 1e-3);
+
+            // Verify screen_delta_to_bed_mm matches finite difference of screen_to_bed_mm.
+            let delta = vec2(24.0, -16.0);
+            let (dx, dy) = m.screen_delta_to_bed_mm(delta);
+            let shifted = m.screen_to_bed_mm(screen + delta);
+            assert!(((shifted.0 - pt.0) - dx).abs() < 1e-3);
+            assert!(((shifted.1 - pt.1) - dy).abs() < 1e-3);
+
+            // Verify each screen edge pull moves the bed edge lying on that screen side.
+            for (pull_x, pull_y) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                let (bx, by) = m.screen_pull_to_bed_pull(pull_x, pull_y);
+                let edge_screen = m.scope_rect.center()
+                    + vec2(
+                        pull_x as f32 * m.scope_rect.width() * 0.5,
+                        pull_y as f32 * m.scope_rect.height() * 0.5,
+                    );
+                let (edge_x, edge_y) = m.screen_to_bed_mm(edge_screen);
+                match bx {
+                    -1 => assert!((edge_x - scope.left()).abs() < 1e-3),
+                    1 => assert!((edge_x - (scope.left() + scope.width())).abs() < 1e-3),
+                    _ => {}
+                }
+                match by {
+                    -1 => assert!((edge_y - scope.top()).abs() < 1e-3),
+                    1 => assert!((edge_y - (scope.top() + scope.height())).abs() < 1e-3),
+                    _ => {}
+                }
+            }
+        }
+
+        // Bed top-left moves clockwise: LT (0°) -> RT (90°) -> RB (180°) -> LB (270°).
+        let tl_0 = view
+            .mapping(scope, Rotation::Deg0, viewport)
+            .bed_mm_to_screen(scope.left(), scope.top());
+        let tl_90 = view
+            .mapping(scope, Rotation::Deg90, viewport)
+            .bed_mm_to_screen(scope.left(), scope.top());
+        let tl_180 = view
+            .mapping(scope, Rotation::Deg180, viewport)
+            .bed_mm_to_screen(scope.left(), scope.top());
+        let tl_270 = view
+            .mapping(scope, Rotation::Deg270, viewport)
+            .bed_mm_to_screen(scope.left(), scope.top());
+
+        assert!(
+            (tl_0
+                - view
+                    .mapping(scope, Rotation::Deg0, viewport)
+                    .scope_rect
+                    .left_top())
+            .length()
+                < 1e-2
+        );
+        assert!(
+            (tl_90
+                - view
+                    .mapping(scope, Rotation::Deg90, viewport)
+                    .scope_rect
+                    .right_top())
+            .length()
+                < 1e-2
+        );
+        assert!(
+            (tl_180
+                - view
+                    .mapping(scope, Rotation::Deg180, viewport)
+                    .scope_rect
+                    .right_bottom())
+            .length()
+                < 1e-2
+        );
+        assert!(
+            (tl_270
+                - view
+                    .mapping(scope, Rotation::Deg270, viewport)
+                    .scope_rect
+                    .left_bottom())
+            .length()
+                < 1e-2
+        );
     }
 }

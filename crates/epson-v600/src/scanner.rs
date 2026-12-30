@@ -515,6 +515,69 @@ pub enum ColorSpace {
     SrgbIec61966,
 }
 
+/// Clockwise rotation applied to the scanned image and preview.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Display,
+    EnumString,
+    VariantArray,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+pub enum Rotation {
+    #[default]
+    #[strum(serialize = "0°")]
+    Deg0,
+    #[strum(serialize = "90°")]
+    Deg90,
+    #[strum(serialize = "180°")]
+    Deg180,
+    #[strum(serialize = "270°")]
+    Deg270,
+}
+
+impl Rotation {
+    /// Rotate 90° clockwise.
+    pub const fn cw(self) -> Self {
+        match self {
+            Self::Deg0 => Self::Deg90,
+            Self::Deg90 => Self::Deg180,
+            Self::Deg180 => Self::Deg270,
+            Self::Deg270 => Self::Deg0,
+        }
+    }
+
+    /// Rotate 90° counter-clockwise.
+    pub const fn ccw(self) -> Self {
+        match self {
+            Self::Deg0 => Self::Deg270,
+            Self::Deg90 => Self::Deg0,
+            Self::Deg180 => Self::Deg90,
+            Self::Deg270 => Self::Deg180,
+        }
+    }
+
+    /// Whether this rotation swaps image width and height (`90°` or `270°`).
+    pub const fn swaps_axes(self) -> bool {
+        matches!(self, Self::Deg90 | Self::Deg270)
+    }
+
+    /// Clockwise angle in degrees (`0`, `90`, `180`, or `270`).
+    pub const fn degrees(self) -> u16 {
+        match self {
+            Self::Deg0 => 0,
+            Self::Deg90 => 90,
+            Self::Deg180 => 180,
+            Self::Deg270 => 270,
+        }
+    }
+}
+
 /// Everything a scan is made with.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -527,6 +590,8 @@ pub struct ScanSettings {
     pub gamma_correction: GammaCorrection,
     pub color_correction: ColorCorrection,
     pub color_space: ColorSpace,
+    #[serde(default)]
+    pub rotation: Rotation,
 }
 
 /// Whether a pass produces a saved scan or only updates the bed preview.
@@ -556,6 +621,8 @@ pub struct ActivePass {
     pub id: u64,
     pub kind: PassKind,
     pub area: ScanArea,
+    #[serde(default)]
+    pub rotation: Rotation,
     pub stage: PassStage,
     /// Output scanlines received so far.
     pub lines_done: u32,
@@ -674,8 +741,41 @@ mod tests {
                 "gammaCorrection": "2.2",
                 "colorCorrection": "yes",
                 "colorSpace": "sRGB IEC61966-2.1",
+                "rotation": "0°",
             })
         );
+    }
+
+    #[test]
+    fn settings_without_rotation_default_to_zero_degrees() {
+        let json = serde_json::json!({
+            "area": {"source": "Flatbed", "left": 0.0, "top": 0.0, "width": 215.9, "height": 297.18},
+            "mode": "Color",
+            "depth": "8",
+            "resolution": "400",
+            "format": "tiff",
+            "gammaCorrection": "2.2",
+            "colorCorrection": "yes",
+            "colorSpace": "sRGB IEC61966-2.1",
+        });
+        let settings: ScanSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(settings.rotation, Rotation::Deg0);
+    }
+
+    #[test]
+    fn rotation_steps_and_axes() {
+        assert_eq!(Rotation::Deg0.cw(), Rotation::Deg90);
+        assert_eq!(Rotation::Deg90.cw(), Rotation::Deg180);
+        assert_eq!(Rotation::Deg180.cw(), Rotation::Deg270);
+        assert_eq!(Rotation::Deg270.cw(), Rotation::Deg0);
+        for &rot in Rotation::VARIANTS {
+            assert_eq!(rot.cw().ccw(), rot);
+            assert_eq!(rot.ccw().cw(), rot);
+        }
+        assert!(!Rotation::Deg0.swaps_axes());
+        assert!(Rotation::Deg90.swaps_axes());
+        assert!(!Rotation::Deg180.swaps_axes());
+        assert!(Rotation::Deg270.swaps_axes());
     }
 
     #[test]
@@ -749,6 +849,7 @@ mod tests {
                 id: 3,
                 kind: PassKind::Scan,
                 area: ScanArea::clamped(Source::Flatbed, 10.0, 20.0, 100.0, 150.0),
+                rotation: Rotation::Deg90,
                 stage: PassStage::Scanning,
                 lines_done: 500,
                 total_lines: 1000,
