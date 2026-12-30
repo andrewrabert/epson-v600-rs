@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use epson_v600::scan::{ScanName, ScanNameError};
 use epson_v600::scanner::{
-    ActivePass, FinishedPass, PassKind, PassOutcome, PassStage, PreviewStrip, Resolution, ScanSettings,
-    ScannerStatus, Source,
+    ActivePass, FinishedPass, PassKind, PassOutcome, PassStage, PreviewStrip, Resolution, ScanArea,
+    ScanSettings, ScannerStatus, Source,
 };
 use esint_v600::driver::{ColorMode, GammaConfig, ScanConfig, ScanSetupStage, ScanSource, V600Driver};
 use esint_v600::usb::UsbTransport;
@@ -23,9 +23,9 @@ use esint_v600::usb::UsbTransport;
 use crate::EMBEDDED_FIRMWARE;
 use crate::archive::Archive;
 use crate::imaging::{
-    ColorProcessor, JpegOptions, PREVIEW_HEIGHT, PREVIEW_WIDTH, ScanFileEncoder, StreamingRgbResizer,
-    THUMBNAIL_MAX_SIDE, VerticalResampler, embed_on_preview_canvas, encode_jpeg_to_writer,
-    encode_mode_and_depth, format_extension, preview_rect, unpack_u16_le,
+    ColorProcessor, JpegOptions, PREVIEW_MAX_SIDE, ScanFileEncoder, StreamingRgbResizer, THUMBNAIL_MAX_SIDE,
+    VerticalResampler, encode_jpeg_to_writer, encode_mode_and_depth, fit_within_dimensions, format_extension,
+    unpack_u16_le,
 };
 use crate::usbfs::{UsbfsTransport, select_device};
 
@@ -195,10 +195,17 @@ impl PassProgressUpdater {
     }
 }
 
+/// The stored preview of the last pass: the scanned area and its JPEG image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviewImage {
+    pub area: ScanArea,
+    pub jpeg: Vec<u8>,
+}
+
 pub struct Scanner {
     config: ScannerConfig,
     lock: Arc<tokio::sync::Mutex<()>>,
-    preview: Arc<tokio::sync::RwLock<Option<Vec<u8>>>>,
+    preview: Arc<tokio::sync::RwLock<Option<PreviewImage>>>,
     state: Arc<Mutex<PassState>>,
     status_tx: tokio::sync::watch::Sender<ScannerStatus>,
     strip_tx: tokio::sync::broadcast::Sender<Arc<PreviewStrip>>,
@@ -469,8 +476,8 @@ impl Scanner {
             .map(drop)
     }
 
-    /// The preview the last pass left, a JPEG kept in memory, if one exists.
-    pub async fn preview_image(&self) -> Option<Vec<u8>> {
+    /// The preview the last pass left, kept in memory along with the area it depicts, if one exists.
+    pub async fn preview_image(&self) -> Option<PreviewImage> {
         self.preview.read().await.clone()
     }
 
@@ -494,8 +501,8 @@ impl Scanner {
             PassKind::Scan => resolution_dpi(settings.resolution),
             PassKind::Preview => resolution_dpi(PREVIEW_RESOLUTION),
         };
-        let (_, total_lines) = build_hw_scan_config(&settings, target_dpi);
-        let (_, _, pv_w, pv_h) = preview_rect(settings.area);
+        let (hw_cfg, total_lines) = build_hw_scan_config(&settings, target_dpi);
+        let (pv_w, pv_h) = fit_within_dimensions(hw_cfg.width, total_lines, PREVIEW_MAX_SIDE);
         let cancel = Arc::new(AtomicBool::new(false));
 
         let (active, initial_status) = {
@@ -575,7 +582,10 @@ impl Scanner {
 
             let (reply, outcome) = match result {
                 Ok((maybe_name, preview_jpeg)) => {
-                    *preview.write().await = Some(preview_jpeg);
+                    *preview.write().await = Some(PreviewImage {
+                        area: settings.area,
+                        jpeg: preview_jpeg,
+                    });
                     match (maybe_name, archive) {
                         (Some(name), Some(archive)) => match archive.scan(&name).await {
                             Ok(scan) => (Ok(Some(name)), PassOutcome::Scanned { scan }),
@@ -769,7 +779,7 @@ fn execute_pass_blocking(
         PassTargets::Preview => None,
     };
 
-    let (pv_x, pv_y, pv_w, pv_h) = preview_rect(settings.area);
+    let (pv_w, pv_h) = fit_within_dimensions(out_width, out_height, PREVIEW_MAX_SIDE);
     let mut preview_resizer = StreamingRgbResizer::new(out_width, out_height, pv_w, pv_h);
     let mut vertical = VerticalResampler::new(hw_cfg.height, out_height);
 
@@ -871,16 +881,15 @@ fn execute_pass_blocking(
     updater.set_lines_done(out_height);
     updater.set_stage(PassStage::Saving);
 
-    // Encode the bed preview JPEG in memory.
+    // Encode the cropped preview JPEG in memory (without out-of-scope padding).
     let preview_rgb = preview_resizer.finish_rgb8();
-    let preview_canvas = embed_on_preview_canvas(pv_x, pv_y, pv_w, pv_h, &preview_rgb);
     let mut preview_jpeg = Vec::new();
     encode_jpeg_to_writer(
         &mut preview_jpeg,
-        &preview_canvas,
+        &preview_rgb,
         JpegOptions {
-            width: PREVIEW_WIDTH,
-            height: PREVIEW_HEIGHT,
+            width: pv_w,
+            height: pv_h,
             channels: 3,
             quality: 85,
             dpi: None,
@@ -1003,8 +1012,9 @@ mod tests {
         assert_eq!(&thumb_bytes[0..2], &[0xFF, 0xD8]);
         assert!(thumb_bytes.windows(12).any(|w| w == b"ICC_PROFILE\0"));
 
-        let preview_bytes = scanner.preview_image().await.unwrap();
-        assert_eq!(&preview_bytes[0..2], &[0xFF, 0xD8]);
+        let preview = scanner.preview_image().await.unwrap();
+        assert_eq!(preview.area, settings.area);
+        assert_eq!(&preview.jpeg[0..2], &[0xFF, 0xD8]);
 
         // Staging directories must not appear as scans in the archive.
         let listed = archive.scans().await.unwrap();
@@ -1083,8 +1093,9 @@ mod tests {
 
         assert!(archive.scans().await.unwrap().is_empty());
         let preview = scanner.preview_image().await.unwrap();
-        assert_eq!(&preview[0..2], &[0xFF, 0xD8]);
-        assert!(preview.windows(12).any(|w| w == b"ICC_PROFILE\0"));
+        assert_eq!(preview.area, settings.area);
+        assert_eq!(&preview.jpeg[0..2], &[0xFF, 0xD8]);
+        assert!(preview.jpeg.windows(12).any(|w| w == b"ICC_PROFILE\0"));
     }
 
     #[tokio::test]
@@ -1332,10 +1343,7 @@ mod tests {
 
         // No scan file saved, and previous preview is preserved.
         assert!(archive.scans().await.unwrap().is_empty());
-        assert_eq!(
-            scanner.preview_image().await.as_deref(),
-            Some(original_preview.as_slice())
-        );
+        assert_eq!(scanner.preview_image().await.as_ref(), Some(&original_preview));
 
         // A subsequent scan works normally after cancellation.
         pause_now.store(false, Ordering::SeqCst);

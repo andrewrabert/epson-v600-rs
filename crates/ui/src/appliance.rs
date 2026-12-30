@@ -6,10 +6,17 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui;
 use epson_v600::scan::{Scan, ScanName};
-use epson_v600::scanner::{ActivePass, PreviewStrip, ScanSettings, ScannerStatus};
+use epson_v600::scanner::{ActivePass, PreviewStrip, ScanArea, ScanSettings, ScannerStatus, Source};
 use ewebsock::{WsEvent, WsMessage, WsReceiver, WsSender};
 
 const WS_RECONNECT_DELAY_SECS: f64 = 2.0;
+const PREVIEW_AREA_HEADER: &str = "x-preview-area";
+
+/// A stored preview fetched from the appliance: the scanned area and its JPEG bytes.
+pub struct Preview {
+    pub area: ScanArea,
+    pub jpeg: Vec<u8>,
+}
 
 struct PendingReply {
     foreground: bool,
@@ -39,8 +46,8 @@ pub enum Reply {
     PassCancelled(ScannerStatus),
     /// An incremental horizontal JPEG strip of the active pass's preview.
     PreviewStrip(PreviewStrip),
-    /// The preview of the bed, a JPEG, if the appliance keeps one.
-    Preview(Option<Vec<u8>>),
+    /// The preview of the last scanned/previewed area, if the appliance keeps one.
+    Preview(Option<Preview>),
     PreviewCleared,
     Renamed(Scan),
     Removed(ScanName),
@@ -201,7 +208,16 @@ impl Appliance {
         self.ask(Ok(request), |response| {
             Ok(Reply::Preview(match response.status {
                 204 => None,
-                _ => Some(response.bytes),
+                _ => {
+                    let area = match response.headers.get(PREVIEW_AREA_HEADER) {
+                        Some(raw) => serde_json::from_str::<ScanArea>(raw)?,
+                        None => ScanArea::whole(Source::Flatbed),
+                    };
+                    Some(Preview {
+                        area,
+                        jpeg: response.bytes,
+                    })
+                }
             }))
         });
     }

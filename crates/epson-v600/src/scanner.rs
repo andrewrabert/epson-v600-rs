@@ -255,6 +255,25 @@ impl ScanArea {
     pub fn height(self) -> f64 {
         self.height
     }
+
+    /// Whether this area covers the entire bed of its source.
+    pub fn is_whole(self) -> bool {
+        let bed = self.source.bed();
+        self.left.abs() < 1e-3
+            && self.top.abs() < 1e-3
+            && (self.width - bed.width).abs() < 1e-2
+            && (self.height - bed.height).abs() < 1e-2
+    }
+
+    /// Whether `other` shares the same source and lies completely inside `self`.
+    pub fn contains(self, other: Self) -> bool {
+        const EPS: f64 = 1e-3;
+        self.source == other.source
+            && other.left >= self.left - EPS
+            && other.top >= self.top - EPS
+            && (other.left + other.width) <= (self.left + self.width) + EPS
+            && (other.top + other.height) <= (self.top + self.height) + EPS
+    }
 }
 
 impl Default for ScanArea {
@@ -693,6 +712,26 @@ mod tests {
         assert_eq!(area.left(), 215.9 - 100.0);
         assert_eq!(area.top(), 0.0);
         assert_eq!(area.height(), 297.18);
+    }
+
+    #[test]
+    fn scan_area_whole_and_contains() {
+        let full_fbf = ScanArea::whole(Source::Flatbed);
+        let full_tpu = ScanArea::whole(Source::TransparencyUnit);
+        let crop = ScanArea::clamped(Source::Flatbed, 40.0, 60.0, 100.0, 150.0);
+        let inner = ScanArea::clamped(Source::Flatbed, 50.0, 70.0, 40.0, 50.0);
+        let outside = ScanArea::clamped(Source::Flatbed, 30.0, 60.0, 100.0, 150.0);
+
+        assert!(full_fbf.is_whole());
+        assert!(full_tpu.is_whole());
+        assert!(!crop.is_whole());
+
+        assert!(full_fbf.contains(crop));
+        assert!(crop.contains(crop));
+        assert!(crop.contains(inner));
+        assert!(!crop.contains(outside));
+        assert!(!crop.contains(full_fbf));
+        assert!(!full_fbf.contains(full_tpu));
     }
 
     #[test]

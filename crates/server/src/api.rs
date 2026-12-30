@@ -142,17 +142,25 @@ async fn thumbnail(
     Ok(([(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response())
 }
 
-/// Answers with the preview of the bed, or with no content when none is kept.
+/// Response header carrying the JSON-encoded [`ScanArea`](epson_v600::scanner::ScanArea)
+/// covered by the JPEG returned from `GET /api/v1/preview`.
+const PREVIEW_AREA_HEADER: &str = "x-preview-area";
+
+/// Answers with the preview of the last scanned/previewed region, or with no content when none is kept.
 async fn preview_image(State(appliance): State<Arc<Appliance>>) -> Response {
     match appliance.scanner.preview_image().await {
-        Some(jpeg) => (
-            [
-                (header::CONTENT_TYPE, "image/jpeg"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            jpeg,
-        )
-            .into_response(),
+        Some(preview) => {
+            let area = serde_json::to_string(&preview.area).expect("ScanArea always serializes to JSON");
+            (
+                [
+                    (header::CONTENT_TYPE, "image/jpeg".to_owned()),
+                    (header::CACHE_CONTROL, "no-store".to_owned()),
+                    (header::HeaderName::from_static(PREVIEW_AREA_HEADER), area),
+                ],
+                preview.jpeg,
+            )
+                .into_response()
+        }
         None => ([(header::CACHE_CONTROL, "no-store")], StatusCode::NO_CONTENT).into_response(),
     }
 }
@@ -310,5 +318,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cancel_body.as_ref(), br#"{"active":null,"last":null}"#);
+
+        let preview_resp = preview_image(State(Arc::clone(&appliance))).await;
+        assert_eq!(preview_resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn preview_endpoint_includes_scanned_area_header() {
+        use epson_v600::scanner::{ScanArea, Source};
+        use esint_v600::usb::UsbTransport;
+        use v600_harness::types::{ScanScenario, UsbTransport as HarnessUsb};
+        use v600_harness::virtual_v600::VirtualV600;
+
+        struct MockTransport(VirtualV600);
+        impl UsbTransport for MockTransport {
+            fn write_bulk(&mut self, data: &[u8]) -> Result<usize, String> {
+                HarnessUsb::write_bulk(&mut self.0, data)
+            }
+            fn read_bulk(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+                HarnessUsb::read_bulk(&mut self.0, buf)
+            }
+        }
+
+        unsafe {
+            std::env::set_var("ESINT_NO_SLEEP", "1");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let scanner = Scanner::with_transport(
+            ScannerConfig {
+                device: None,
+                usb_timeout: Duration::from_secs(30),
+                scan_timeout: Duration::from_secs(30),
+            },
+            Arc::new(|_timeout, _cancel| {
+                let mut sc = ScanScenario::default_fbf("api_preview_test", 200, 64, 64);
+                sc.cold_boot = false;
+                Ok(Box::new(MockTransport(VirtualV600::from_scenario(&sc))) as Box<dyn UsbTransport>)
+            }),
+        );
+        let area = ScanArea::clamped(Source::Flatbed, 25.0, 40.0, 50.0, 30.0);
+        let settings = ScanSettings {
+            area,
+            ..ScanSettings::default()
+        };
+        scanner.preview(&settings).await.unwrap();
+
+        let appliance = Arc::new(Appliance {
+            archive: Archive::new(dir.path().join("scans"), dir.path().join("thumbnails")),
+            scanner,
+        });
+        let resp = preview_image(State(appliance)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/jpeg");
+        let area_header = resp.headers()[PREVIEW_AREA_HEADER].to_str().unwrap();
+        assert_eq!(serde_json::from_str::<ScanArea>(area_header).unwrap(), area);
+        let jpeg = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
     }
 }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use epson_v600::scanner::{
-    ColorCorrection, ColorSpace, Depth, Format, GammaCorrection, Mode, ScanArea, ScanSettings, Source,
+    ColorCorrection, ColorSpace, Depth, Format, GammaCorrection, Mode, ScanSettings, Source,
 };
 use moxcms::{ColorProfile, Layout, RenderingIntent, Transform16BitExecutor, TransformOptions};
 use zune_core::bit_depth::BitDepth as ZuneBitDepth;
@@ -27,14 +27,11 @@ const ICC_ADOBE_RGB_1998: &[u8] = include_bytes!("../../../blobs/icc/color_space
 const ICC_EPSON_SRGB: &[u8] = include_bytes!("../../../blobs/icc/color_space/EPSON sRGB.icc");
 const ICC_SRGB_IEC61966: &[u8] = include_bytes!("../../../blobs/icc/color_space/sRGB IEC61966-2.1.icc");
 
-/// Dimensions of the preview JPEG covering the full flatbed glass (`215.9 × 297.18 mm`).
-pub const PREVIEW_WIDTH: u32 = 868;
-pub const PREVIEW_HEIGHT: u32 = 1195;
+/// Maximum width or height of an in-memory preview JPEG.
+pub const PREVIEW_MAX_SIDE: u32 = 1600;
 
 /// Maximum width or height of a scan's archive thumbnail JPEG.
 pub const THUMBNAIL_MAX_SIDE: u32 = 128;
-
-const PREVIEW_MM_TO_PX: f64 = PREVIEW_WIDTH as f64 / 215.9;
 
 /// File extension (including leading dot) for a scan format.
 pub fn format_extension(format: Format) -> &'static str {
@@ -324,15 +321,7 @@ impl StreamingRgbResizer {
 
     /// Fit `(src_w, src_h)` inside `max_side × max_side` while keeping aspect ratio.
     pub fn fit_within(src_w: u32, src_h: u32, max_side: u32) -> Self {
-        let (dst_w, dst_h) = if src_w >= src_h {
-            let w = max_side.min(src_w).max(1);
-            let h = ((src_h as f64 * w as f64 / src_w.max(1) as f64).round() as u32).max(1);
-            (w, h)
-        } else {
-            let h = max_side.min(src_h).max(1);
-            let w = ((src_w as f64 * h as f64 / src_h.max(1) as f64).round() as u32).max(1);
-            (w, h)
-        };
+        let (dst_w, dst_h) = fit_within_dimensions(src_w, src_h, max_side);
         Self::new(src_w, src_h, dst_w, dst_h)
     }
 
@@ -444,52 +433,17 @@ fn map_range(src: u32, src_len: u32, dst_len: u32) -> (usize, usize) {
     }
 }
 
-/// Computes `(dst_x, dst_y, dst_w, dst_h)` on the `868 × 1195` flatbed preview canvas.
-pub fn preview_rect(area: ScanArea) -> (u32, u32, u32, u32) {
-    let fbf = Source::Flatbed.bed();
-    let is_full_flatbed = area.source() == Source::Flatbed
-        && area.left().abs() < 1e-3
-        && area.top().abs() < 1e-3
-        && (area.width() - fbf.width).abs() < 0.1
-        && (area.height() - fbf.height).abs() < 0.1;
-    if is_full_flatbed {
-        return (0, 0, PREVIEW_WIDTH, PREVIEW_HEIGHT);
+/// Computes dimensions fitting `(src_w, src_h)` inside `max_side × max_side` without upsampling.
+pub fn fit_within_dimensions(src_w: u32, src_h: u32, max_side: u32) -> (u32, u32) {
+    if src_w >= src_h {
+        let w = max_side.min(src_w).max(1);
+        let h = ((src_h as f64 * w as f64 / src_w.max(1) as f64).round() as u32).max(1);
+        (w, h)
+    } else {
+        let h = max_side.min(src_h).max(1);
+        let w = ((src_w as f64 * h as f64 / src_h.max(1) as f64).round() as u32).max(1);
+        (w, h)
     }
-
-    let w = (area.width() * PREVIEW_MM_TO_PX)
-        .round()
-        .clamp(1.0, PREVIEW_WIDTH as f64) as u32;
-    let h = (area.height() * PREVIEW_MM_TO_PX)
-        .round()
-        .clamp(1.0, PREVIEW_HEIGHT as f64) as u32;
-    let x = (area.left() * PREVIEW_MM_TO_PX)
-        .round()
-        .clamp(0.0, (PREVIEW_WIDTH - w) as f64) as u32;
-    let y = (area.top() * PREVIEW_MM_TO_PX)
-        .round()
-        .clamp(0.0, (PREVIEW_HEIGHT - h) as f64) as u32;
-    (x, y, w, h)
-}
-
-/// Place a resized `w × h` RGB8 scan onto an `868 × 1195` flatbed canvas at `(x, y)`.
-pub fn embed_on_preview_canvas(x: u32, y: u32, w: u32, h: u32, rgb8: &[u8]) -> Vec<u8> {
-    if x == 0 && y == 0 && w == PREVIEW_WIDTH && h == PREVIEW_HEIGHT {
-        return rgb8.to_vec();
-    }
-    let mut canvas = vec![0u8; (PREVIEW_WIDTH as usize) * (PREVIEW_HEIGHT as usize) * 3];
-    let dst_stride = (PREVIEW_WIDTH as usize) * 3;
-    let src_stride = (w as usize) * 3;
-    for row in 0..(h as usize) {
-        let dy = y as usize + row;
-        if dy >= PREVIEW_HEIGHT as usize {
-            break;
-        }
-        let dst_off = dy * dst_stride + (x as usize) * 3;
-        let src_off = row * src_stride;
-        let copy_len = src_stride.min(dst_stride.saturating_sub((x as usize) * 3));
-        canvas[dst_off..dst_off + copy_len].copy_from_slice(&rgb8[src_off..src_off + copy_len]);
-    }
-    canvas
 }
 
 /// Parameters for encoding an 8-bit JPEG image.

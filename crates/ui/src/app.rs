@@ -191,8 +191,8 @@ impl eframe::App for App {
                     self.scans_page.list(scans);
                     continue;
                 }
-                Reply::Preview(jpeg) => {
-                    self.scan_page.show_preview(ctx, jpeg);
+                Reply::Preview(preview) => {
+                    self.scan_page.show_preview(ctx, preview);
                     continue;
                 }
                 Reply::PassStarted(active) => {
