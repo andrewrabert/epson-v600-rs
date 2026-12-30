@@ -301,6 +301,14 @@ pub struct ManualExposure {
     pub skip_calibration: bool,
 }
 
+/// High-level setup phase reported by [`V600Driver::start_scan_with_hooks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanSetupStage {
+    Preparing,
+    WarmingUp,
+    Calibrating,
+}
+
 /// Active exposure / AFE parameters programmed for a scan session.
 #[derive(Debug, Clone, Copy)]
 pub struct ExposureSummary {
@@ -793,8 +801,19 @@ impl V600Driver {
 
     /// Wait until lamp warm-up (`1B 03` bit `0x01`) and busy bits (`0x42`) clear.
     pub fn wait_warmup(&mut self, timeout: Duration) -> Result<(), String> {
+        self.wait_warmup_cancellable(timeout, || false)
+    }
+
+    fn wait_warmup_cancellable(
+        &mut self,
+        timeout: Duration,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<(), String> {
         let start = Instant::now();
         loop {
+            if is_cancelled() {
+                return Err("scan cancelled".to_string());
+            }
             let st = self.usb.cmd_status()?;
             if (st[0] & 0x80) != 0 {
                 return Err(format!(
@@ -898,7 +917,26 @@ impl V600Driver {
 
     /// Prepare, calibrate, program hardware, start `1E 47`/`1E 48`, and return a streaming [`ScanSession`].
     pub fn start_scan(&mut self, cfg: &ScanConfig) -> Result<ScanSession<'_>, String> {
+        self.start_scan_with_hooks(cfg, |_| {}, || false)
+    }
+
+    /// Like [`Self::start_scan`], reporting high-level setup stages and checking `is_cancelled`
+    /// at clean USB command boundaries (including during lamp warm-up and before calibration/shading).
+    pub fn start_scan_with_hooks<FStage, FCancel>(
+        &mut self,
+        cfg: &ScanConfig,
+        mut on_stage: FStage,
+        is_cancelled: FCancel,
+    ) -> Result<ScanSession<'_>, String>
+    where
+        FStage: FnMut(ScanSetupStage),
+        FCancel: Fn() -> bool,
+    {
         cfg.validate(self.tpu_attached)?;
+        if is_cancelled() {
+            return Err("scan cancelled".to_string());
+        }
+        on_stage(ScanSetupStage::Preparing);
 
         // Upload user gamma LUTs if specified; otherwise reset gamma_codes to 10 (linear identity).
         if let Some(ref luts) = cfg.gamma.user_luts {
@@ -978,7 +1016,8 @@ impl V600Driver {
             self.usb.cmd_lamp(ctx.fbf_lamp_cmd)?;
             let st_after = self.usb.cmd_status()?;
             if (st_after[0] & 0x01) != 0 {
-                self.wait_warmup(Duration::from_secs(cfg.warmup_timeout_secs))?;
+                on_stage(ScanSetupStage::WarmingUp);
+                self.wait_warmup_cancellable(Duration::from_secs(cfg.warmup_timeout_secs), &is_cancelled)?;
             }
             match ctx.fbf_lamp_cmd {
                 0x01 => {
@@ -1037,6 +1076,10 @@ impl V600Driver {
         }
 
         // 6. Record pre-calibration FBF carriage position
+        if is_cancelled() {
+            return Err("scan cancelled".to_string());
+        }
+        on_stage(ScanSetupStage::Calibrating);
         ctx.cal_base_pos = self.usb.read_fbf_pos(ctx.tpu_attached)?;
 
         // 7. Run source-specific calibration (or `1E 93 00` preset in fast mode, or skip when requested)
@@ -1117,6 +1160,9 @@ impl V600Driver {
         }
 
         // 8. Dark & white shading calibration
+        if is_cancelled() {
+            return Err("scan cancelled".to_string());
+        }
         if !ctx.disable_shading && !ctx.fast_mode {
             run_shading(&mut self.usb, &mut ctx)?;
         }
@@ -1172,6 +1218,9 @@ impl V600Driver {
         }
 
         // 13. Program hardware (`SYMBOL_807`) and start streaming (`1E 47` / `1E 48`)
+        if is_cancelled() {
+            return Err("scan cancelled".to_string());
+        }
         let main_req = HwScanRequest::for_main_scan(&ctx);
         let _ = program_scan_hardware(&mut self.usb, &main_req)?;
         if ctx.fast_mode {

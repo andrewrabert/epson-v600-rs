@@ -3,13 +3,14 @@
 use std::sync::Arc;
 
 use axum::body::Body;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as Named, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use epson_v600::scan::{Scan, ScanName};
-use epson_v600::scanner::ScanSettings;
+use epson_v600::scanner::{ActivePass, ScanSettings};
 use tokio_util::io::ReaderStream;
 use tower_http::trace::TraceLayer;
 
@@ -72,6 +73,8 @@ pub fn router(appliance: Arc<Appliance>) -> Router {
             "/api/v1/preview",
             get(preview_image).post(preview).delete(clear_preview),
         )
+        .route("/api/v1/pass", get(pass_status).delete(cancel_pass))
+        .route("/api/v1/pass/ws", get(pass_ws))
         .layer(TraceLayer::new_for_http())
         .with_state(appliance)
 }
@@ -87,9 +90,11 @@ async fn scans(State(appliance): State<Arc<Appliance>>) -> Result<Json<Vec<Scan>
 async fn scan(
     State(appliance): State<Arc<Appliance>>,
     Json(settings): Json<ScanSettings>,
-) -> Result<Json<Scan>, ApiError> {
-    let name = appliance.scanner.scan(&settings, &appliance.archive).await?;
-    Ok(Json(appliance.archive.scan(&name).await?))
+) -> Result<(StatusCode, Json<ActivePass>), ApiError> {
+    let active = appliance
+        .scanner
+        .start_scan(settings, appliance.archive.clone())?;
+    Ok((StatusCode::ACCEPTED, Json(active)))
 }
 
 async fn download(
@@ -140,17 +145,24 @@ async fn thumbnail(
 /// Answers with the preview of the bed, or with no content when none is kept.
 async fn preview_image(State(appliance): State<Arc<Appliance>>) -> Response {
     match appliance.scanner.preview_image().await {
-        Some(jpeg) => ([(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response(),
-        None => StatusCode::NO_CONTENT.into_response(),
+        Some(jpeg) => (
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            jpeg,
+        )
+            .into_response(),
+        None => ([(header::CACHE_CONTROL, "no-store")], StatusCode::NO_CONTENT).into_response(),
     }
 }
 
 async fn preview(
     State(appliance): State<Arc<Appliance>>,
     Json(settings): Json<ScanSettings>,
-) -> Result<StatusCode, ApiError> {
-    appliance.scanner.preview(&settings).await?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Result<(StatusCode, Json<ActivePass>), ApiError> {
+    let active = appliance.scanner.start_preview(settings)?;
+    Ok((StatusCode::ACCEPTED, Json(active)))
 }
 
 async fn clear_preview(State(appliance): State<Arc<Appliance>>) -> StatusCode {
@@ -158,9 +170,106 @@ async fn clear_preview(State(appliance): State<Arc<Appliance>>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
+async fn pass_status(State(appliance): State<Arc<Appliance>>) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(appliance.scanner.status()),
+    )
+        .into_response()
+}
+
+async fn cancel_pass(State(appliance): State<Arc<Appliance>>) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(appliance.scanner.cancel()),
+    )
+        .into_response()
+}
+
+async fn pass_ws(ws: WebSocketUpgrade, State(appliance): State<Arc<Appliance>>) -> Response {
+    ws.on_upgrade(move |socket| handle_pass_ws(socket, appliance))
+}
+
+/// Streams live [`ScannerStatus`] updates (JSON text frames) and incremental
+/// [`PreviewStrip`](epson_v600::scanner::PreviewStrip) bands (binary frames) over a single WebSocket.
+async fn handle_pass_ws(mut socket: WebSocket, appliance: Arc<Appliance>) {
+    // Subscribe before snapshotting so no status update or strip can be missed in between.
+    let mut status_rx = appliance.scanner.subscribe_status();
+    let mut strip_rx = appliance.scanner.subscribe_strips();
+
+    let (initial_status, catchup) = appliance.scanner.snapshot_for_ws();
+    let _ = status_rx.borrow_and_update();
+
+    if let Ok(text) = serde_json::to_string(&initial_status)
+        && socket.send(Message::Text(text.into())).await.is_err()
+    {
+        return;
+    }
+
+    let mut sent_up_to: Option<(u64, u32)> = None;
+    if let Some(strip) = catchup {
+        sent_up_to = Some((strip.pass_id, strip.y + strip.height));
+        if socket.send(Message::Binary(strip.encode().into())).await.is_err() {
+            return;
+        }
+    }
+
+    loop {
+        tokio::select! {
+            changed = status_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let status = status_rx.borrow_and_update().clone();
+                if let Ok(text) = serde_json::to_string(&status)
+                    && socket.send(Message::Text(text.into())).await.is_err()
+                {
+                    break;
+                }
+            }
+            strip = strip_rx.recv() => {
+                match strip {
+                    Ok(strip) => {
+                        if let Some((pid, end_y)) = sent_up_to
+                            && strip.pass_id == pid
+                            && strip.y + strip.height <= end_y
+                        {
+                            continue;
+                        }
+                        sent_up_to = Some((strip.pass_id, strip.y + strip.height));
+                        if socket.send(Message::Binary(strip.encode().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        if let Some(catchup) = appliance.scanner.catchup_strip() {
+                            sent_up_to = Some((catchup.pass_id, catchup.y + catchup.height));
+                            if socket.send(Message::Binary(catchup.encode().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Text(text))) if text.as_str() == "cancel" => {
+                        appliance.scanner.cancel();
+                    }
+                    Some(Ok(_)) => {}
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::ScannerConfig;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn embedded_web_ui_is_single_self_contained_document() {
@@ -173,5 +282,33 @@ mod tests {
         assert!(DOCUMENT.contains(r#"<canvas id="canvas"></canvas>"#));
         assert!(DOCUMENT.contains(r#"export const WASM = ""#));
         assert!(DOCUMENT.contains("__wbg_init("));
+    }
+
+    #[tokio::test]
+    async fn pass_endpoints_report_idle_status_and_no_live_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let appliance = Arc::new(Appliance {
+            archive: Archive::new(dir.path().join("scans"), dir.path().join("thumbnails")),
+            scanner: Scanner::new(ScannerConfig {
+                device: None,
+                usb_timeout: Duration::from_secs(5),
+                scan_timeout: Duration::from_secs(5),
+            }),
+        });
+
+        let status_resp = pass_status(State(Arc::clone(&appliance))).await;
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        assert_eq!(status_resp.headers()[header::CACHE_CONTROL], "no-store");
+        let body = axum::body::to_bytes(status_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), br#"{"active":null,"last":null}"#);
+
+        let cancel_resp = cancel_pass(State(Arc::clone(&appliance))).await;
+        assert_eq!(cancel_resp.status(), StatusCode::OK);
+        let cancel_body = axum::body::to_bytes(cancel_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        assert_eq!(cancel_body.as_ref(), br#"{"active":null,"last":null}"#);
     }
 }

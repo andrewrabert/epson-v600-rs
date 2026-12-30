@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 use strum::{Display, EnumString, VariantArray};
 
+use crate::scan::Scan;
+
 /// Where the scanner reads from.
 #[derive(
     Debug,
@@ -508,6 +510,133 @@ pub struct ScanSettings {
     pub color_space: ColorSpace,
 }
 
+/// Whether a pass produces a saved scan or only updates the bed preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PassKind {
+    Scan,
+    Preview,
+}
+
+/// The phase a running pass is currently in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PassStage {
+    Preparing,
+    WarmingUp,
+    Calibrating,
+    Scanning,
+    Saving,
+    Cancelling,
+}
+
+/// A pass currently running on the scanner.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivePass {
+    pub id: u64,
+    pub kind: PassKind,
+    pub area: ScanArea,
+    pub stage: PassStage,
+    /// Output scanlines received so far.
+    pub lines_done: u32,
+    /// Total output scanlines expected for this pass.
+    pub total_lines: u32,
+    /// Width of the progressive preview image for this pass, in pixels.
+    pub preview_width: u32,
+    /// Height of the progressive preview image for this pass, in pixels.
+    pub preview_height: u32,
+}
+
+impl ActivePass {
+    /// Fraction of output scanlines received so far (`0.0..=1.0`).
+    pub fn progress(&self) -> f32 {
+        if self.total_lines == 0 {
+            0.0
+        } else {
+            (self.lines_done as f32 / self.total_lines as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// One horizontal JPEG strip of a running pass's progressive preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewStrip {
+    pub pass_id: u64,
+    pub total_width: u32,
+    pub total_height: u32,
+    pub y: u32,
+    pub height: u32,
+    pub jpeg: Vec<u8>,
+}
+
+impl PreviewStrip {
+    const HEADER_LEN: usize = 24;
+
+    /// Serializes this strip into a binary WebSocket frame:
+    /// `[pass_id: u64 LE][total_width: u32 LE][total_height: u32 LE][y: u32 LE][height: u32 LE][jpeg...]`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::HEADER_LEN + self.jpeg.len());
+        out.extend_from_slice(&self.pass_id.to_le_bytes());
+        out.extend_from_slice(&self.total_width.to_le_bytes());
+        out.extend_from_slice(&self.total_height.to_le_bytes());
+        out.extend_from_slice(&self.y.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&self.jpeg);
+        out
+    }
+
+    /// Parses a binary WebSocket frame produced by [`Self::encode`].
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() <= Self::HEADER_LEN {
+            return None;
+        }
+        let pass_id = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+        let total_width = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+        let total_height = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+        let y = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+        let height = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+        if total_width == 0 || total_height == 0 || height == 0 || y >= total_height {
+            return None;
+        }
+        Some(Self {
+            pass_id,
+            total_width,
+            total_height,
+            y,
+            height,
+            jpeg: bytes[Self::HEADER_LEN..].to_vec(),
+        })
+    }
+}
+
+/// How a finished pass ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum PassOutcome {
+    Scanned { scan: Scan },
+    Previewed,
+    Cancelled,
+    Failed { message: String },
+}
+
+/// The most recently finished pass, kept so a reloaded or newly opened UI sees how it ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinishedPass {
+    pub id: u64,
+    pub kind: PassKind,
+    pub outcome: PassOutcome,
+}
+
+/// Snapshot of what the scanner is doing right now.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannerStatus {
+    pub active: Option<ActivePass>,
+    pub last: Option<FinishedPass>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,5 +701,45 @@ mod tests {
         assert!(names.contains(&"A4 (Portrait)"));
         assert!(!names.contains(&"A3 (Portrait)"));
         assert!(!names.contains(&"Letter (Portrait)"));
+    }
+
+    #[test]
+    fn scanner_status_survives_the_wire() {
+        let status = ScannerStatus {
+            active: Some(ActivePass {
+                id: 3,
+                kind: PassKind::Scan,
+                area: ScanArea::clamped(Source::Flatbed, 10.0, 20.0, 100.0, 150.0),
+                stage: PassStage::Scanning,
+                lines_done: 500,
+                total_lines: 1000,
+                preview_width: 400,
+                preview_height: 600,
+            }),
+            last: Some(FinishedPass {
+                id: 2,
+                kind: PassKind::Preview,
+                outcome: PassOutcome::Cancelled,
+            }),
+        };
+        assert_eq!(status.active.as_ref().unwrap().progress(), 0.5);
+        let wire = serde_json::to_string(&status).unwrap();
+        assert_eq!(serde_json::from_str::<ScannerStatus>(&wire).unwrap(), status);
+    }
+
+    #[test]
+    fn preview_strip_roundtrips_binary_frame() {
+        let strip = PreviewStrip {
+            pass_id: 42,
+            total_width: 868,
+            total_height: 1195,
+            y: 120,
+            height: 32,
+            jpeg: vec![0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9],
+        };
+        let encoded = strip.encode();
+        assert_eq!(PreviewStrip::decode(&encoded), Some(strip));
+        assert_eq!(PreviewStrip::decode(&encoded[..24]), None);
+        assert_eq!(PreviewStrip::decode(&[0u8; 10]), None);
     }
 }

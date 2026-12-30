@@ -344,6 +344,40 @@ impl StreamingRgbResizer {
         self.dst_h
     }
 
+    /// How many destination rows from `0..dst_h` have been completely filled after
+    /// pushing `lines_done` source rows (`0..=src_h`).
+    pub fn ready_rows(&self, lines_done: u32) -> u32 {
+        if lines_done == 0 {
+            0
+        } else if lines_done >= self.src_h {
+            self.dst_h
+        } else {
+            ((u64::from(lines_done) * u64::from(self.dst_h)) / u64::from(self.src_h))
+                .min(u64::from(self.dst_h)) as u32
+        }
+    }
+
+    /// Snapshot destination rows `start_row..end_row` as packed 8-bit RGB without consuming the resizer.
+    pub fn snapshot_row_range_rgb8(&self, start_row: u32, end_row: u32) -> Vec<u8> {
+        let start = start_row.min(self.dst_h) as usize;
+        let end = end_row.min(self.dst_h).max(start_row.min(self.dst_h)) as usize;
+        let row_px = self.dst_w as usize;
+        let start_px = start * row_px;
+        let end_px = end * row_px;
+        let mut out = Vec::with_capacity((end_px - start_px) * 3);
+        for (sum, &c) in self.sums[start_px..end_px]
+            .iter()
+            .zip(&self.counts[start_px..end_px])
+        {
+            let c = c.max(1);
+            let half = c / 2;
+            out.push(((sum[0] + half) / c).min(255) as u8);
+            out.push(((sum[1] + half) / c).min(255) as u8);
+            out.push(((sum[2] + half) / c).min(255) as u8);
+        }
+        out
+    }
+
     /// Accumulate one 8-bit RGB scanline (`sy` in `0..src_h`).
     pub fn push_rgb8_row(&mut self, sy: u32, rgb8: &[u8]) {
         if sy >= self.src_h {
@@ -894,5 +928,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn resizer_progressive_snapshots_match_final_rows() {
+        // Downsampling: 20 rows -> 5 rows (4 source rows per destination row).
+        let mut down = StreamingRgbResizer::new(4, 20, 2, 5);
+        assert_eq!(down.ready_rows(0), 0);
+        for y in 0..8u32 {
+            let v = (y * 10) as u8;
+            down.push_rgb8_row(y, &[v, v + 1, v + 2].repeat(4));
+        }
+        let ready = down.ready_rows(8);
+        assert_eq!(ready, 2);
+        let band0 = down.snapshot_row_range_rgb8(0, ready);
+        for y in 8..20u32 {
+            let v = (y * 10) as u8;
+            down.push_rgb8_row(y, &[v, v + 1, v + 2].repeat(4));
+        }
+        let band1 = down.snapshot_row_range_rgb8(ready, 5);
+        let full = down.finish_rgb8();
+        assert_eq!(band0, full[..band0.len()]);
+        assert_eq!(band1, full[band0.len()..]);
+
+        // Upsampling: 4 rows -> 10 rows.
+        let mut up = StreamingRgbResizer::new(2, 4, 4, 10);
+        up.push_rgb8_row(0, &[10, 20, 30, 40, 50, 60]);
+        up.push_rgb8_row(1, &[70, 80, 90, 100, 110, 120]);
+        let up_ready = up.ready_rows(2);
+        assert_eq!(up_ready, 5);
+        let up_band0 = up.snapshot_row_range_rgb8(0, up_ready);
+        up.push_rgb8_row(2, &[130, 140, 150, 160, 170, 180]);
+        up.push_rgb8_row(3, &[190, 200, 210, 220, 230, 240]);
+        let up_band1 = up.snapshot_row_range_rgb8(up_ready, 10);
+        let up_full = up.finish_rgb8();
+        assert_eq!(up_band0, up_full[..up_band0.len()]);
+        assert_eq!(up_band1, up_full[up_band0.len()..]);
     }
 }

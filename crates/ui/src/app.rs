@@ -1,7 +1,7 @@
 //! The window: its pages, what the appliance has answered, and what is remembered between visits.
 
 use eframe::egui::{self, Align2, Color32, Sense};
-use epson_v600::scanner::ScanSettings;
+use epson_v600::scanner::{ActivePass, PassKind, PassOutcome, PassStage, ScanSettings, ScannerStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::appliance::{Appliance, Reply};
@@ -15,6 +15,10 @@ pub struct App {
     scans_page: ScansPage,
     preferences: Preferences,
     notices: Vec<Notice>,
+    active_pass: Option<ActivePass>,
+    status_initialized: bool,
+    last_handled_pass_id: Option<u64>,
+    cancel_requested_for: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -74,6 +78,106 @@ impl App {
             scans_page: ScansPage::default(),
             preferences: remembered.preferences,
             notices: Vec::new(),
+            active_pass: None,
+            status_initialized: false,
+            last_handled_pass_id: None,
+            cancel_requested_for: None,
+        }
+    }
+
+    fn request_cancel(&mut self, pass_id: u64) {
+        self.cancel_requested_for = Some(pass_id);
+        if let Some(active) = &mut self.active_pass
+            && active.id == pass_id
+        {
+            active.stage = PassStage::Cancelling;
+        }
+        self.appliance.cancel_pass();
+    }
+
+    fn apply_status(&mut self, now: f64, status: ScannerStatus) {
+        if let Some(current) = &self.active_pass {
+            let response_max_id = status
+                .active
+                .as_ref()
+                .map(|p| p.id)
+                .into_iter()
+                .chain(status.last.as_ref().map(|p| p.id))
+                .max()
+                .unwrap_or(0);
+            if response_max_id < current.id {
+                return;
+            }
+        }
+
+        if !self.status_initialized {
+            self.status_initialized = true;
+            // Don't replay notices/navigation for a pass that already ended before this UI opened.
+            self.last_handled_pass_id = status.last.as_ref().map(|p| p.id);
+        }
+
+        match status.active {
+            Some(mut active) => {
+                if self.active_pass.as_ref().map(|p| p.id) != Some(active.id) {
+                    self.scan_page.clear_live_preview();
+                    self.cancel_requested_for = None;
+                }
+                if self.cancel_requested_for == Some(active.id) {
+                    active.stage = PassStage::Cancelling;
+                }
+                self.active_pass = Some(active);
+            }
+            None => {
+                if self.active_pass.is_some() {
+                    self.active_pass = None;
+                    self.cancel_requested_for = None;
+                    self.scan_page.clear_live_preview();
+                }
+            }
+        }
+
+        if let Some(finished) = status.last
+            && self.last_handled_pass_id.is_none_or(|seen| finished.id > seen)
+        {
+            self.last_handled_pass_id = Some(finished.id);
+            match finished.outcome {
+                PassOutcome::Scanned { scan } => {
+                    // A scan leaves a new preview of the bed behind as well.
+                    self.appliance.fetch_preview();
+                    if self.preferences.show_scans_after_scan {
+                        self.page = Page::Scans;
+                        self.appliance.list_scans();
+                    } else if self.page == Page::Scans {
+                        self.appliance.list_scans();
+                    }
+                    self.notices.push(Notice {
+                        text: format!("Scanned {}", scan.name),
+                        kind: NoticeKind::Done,
+                        until: now + 3.0,
+                    });
+                }
+                PassOutcome::Previewed => {
+                    self.appliance.fetch_preview();
+                }
+                PassOutcome::Cancelled => {
+                    let what = match finished.kind {
+                        PassKind::Scan => "Scan",
+                        PassKind::Preview => "Preview",
+                    };
+                    self.notices.push(Notice {
+                        text: format!("{what} cancelled"),
+                        kind: NoticeKind::Done,
+                        until: now + 3.0,
+                    });
+                }
+                PassOutcome::Failed { message } => {
+                    self.notices.push(Notice {
+                        text: message,
+                        kind: NoticeKind::Failed,
+                        until: now + 10.0,
+                    });
+                }
+            }
         }
     }
 }
@@ -81,7 +185,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = ctx.input(|input| input.time);
-        for reply in self.appliance.replies() {
+        for reply in self.appliance.replies(now) {
             let done = match reply {
                 Reply::Scans(scans) => {
                     self.scans_page.list(scans);
@@ -91,18 +195,22 @@ impl eframe::App for App {
                     self.scan_page.show_preview(ctx, jpeg);
                     continue;
                 }
-                Reply::Previewed => {
-                    self.appliance.fetch_preview();
+                Reply::PassStarted(active) => {
+                    self.status_initialized = true;
+                    if self.active_pass.as_ref().map(|p| p.id) != Some(active.id) {
+                        self.scan_page.clear_live_preview();
+                        self.cancel_requested_for = None;
+                    }
+                    self.active_pass = Some(active);
                     continue;
                 }
-                Reply::Scanned(scan) => {
-                    // A scan leaves a new preview of the bed behind as well.
-                    self.appliance.fetch_preview();
-                    if self.preferences.show_scans_after_scan {
-                        self.page = Page::Scans;
-                        self.appliance.list_scans();
-                    }
-                    format!("Scanned {}", scan.name)
+                Reply::Status(status) | Reply::PassCancelled(status) => {
+                    self.apply_status(now, status);
+                    continue;
+                }
+                Reply::PreviewStrip(strip) => {
+                    self.scan_page.apply_preview_strip(ctx, &strip);
+                    continue;
                 }
                 Reply::PreviewCleared => {
                     self.scan_page.show_preview(ctx, None);
@@ -152,8 +260,84 @@ impl eframe::App for App {
                 }
             });
         });
+
+        let mut cancel_pass_id = None;
+        egui::Panel::bottom("pass status")
+            .exact_size(34.0)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let Some(active) = &self.active_pass else {
+                        ui.weak("Ready");
+                        return;
+                    };
+
+                    let cancelling =
+                        self.cancel_requested_for == Some(active.id) || active.stage == PassStage::Cancelling;
+                    let compact = ui.available_width() < 520.0;
+
+                    ui.add(egui::Spinner::new().size(14.0));
+                    let kind = match active.kind {
+                        PassKind::Scan => "Scan",
+                        PassKind::Preview => "Preview",
+                    };
+                    if !compact {
+                        ui.strong(format!("{kind} ({})", active.area.source()));
+                    }
+
+                    let pct = (active.progress() * 100.0).round() as u32;
+                    let stage_label = match active.stage {
+                        PassStage::Preparing => "Preparing...".to_owned(),
+                        PassStage::WarmingUp => {
+                            if compact {
+                                "Warming up...".to_owned()
+                            } else {
+                                "Warming up lamp...".to_owned()
+                            }
+                        }
+                        PassStage::Calibrating => "Calibrating...".to_owned(),
+                        PassStage::Scanning => {
+                            if compact {
+                                format!("{kind} {pct}%")
+                            } else {
+                                format!("Scanning {pct}% ({}/{})", active.lines_done, active.total_lines)
+                            }
+                        }
+                        PassStage::Saving => "Saving...".to_owned(),
+                        PassStage::Cancelling => "Cancelling...".to_owned(),
+                    };
+
+                    let progress = match active.stage {
+                        PassStage::Saving => 1.0,
+                        PassStage::Scanning | PassStage::Cancelling => active.progress(),
+                        PassStage::Preparing | PassStage::WarmingUp | PassStage::Calibrating => 0.0,
+                    };
+
+                    // Place Cancel on the right first so it never clips on narrow phone screens.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let button_label = if cancelling { "Cancelling..." } else { "Cancel" };
+                        let cancel_btn =
+                            egui::Button::new(egui::RichText::new(button_label).color(Color32::WHITE))
+                                .fill(Color32::from_rgb(189, 54, 47))
+                                .min_size(egui::vec2(84.0, 0.0));
+                        if ui.add_enabled(!cancelling, cancel_btn).clicked() {
+                            cancel_pass_id = Some(active.id);
+                        }
+
+                        let bar_width = ui.available_width().max(60.0);
+                        ui.add(
+                            egui::ProgressBar::new(progress)
+                                .desired_width(bar_width)
+                                .text(stage_label)
+                                .animate(true),
+                        );
+                    });
+                });
+            });
+
         egui::CentralPanel::default().show(ui, |ui| match self.page {
-            Page::Scan => self.scan_page.ui(ui, &mut self.appliance),
+            Page::Scan => self
+                .scan_page
+                .ui(ui, &mut self.appliance, self.active_pass.as_ref()),
             Page::Scans => self.scans_page.ui(ui, &mut self.appliance),
             Page::Settings => {
                 ui.horizontal(|ui| {
@@ -168,6 +352,10 @@ impl eframe::App for App {
                 ui.label(format!("{} {}", epson_v600::APP_NAME, epson_v600::APP_VERSION));
             }
         });
+
+        if let Some(pass_id) = cancel_pass_id {
+            self.request_cancel(pass_id);
+        }
 
         let ctx = ui.ctx().clone();
         // While the appliance is yet to answer, the window is covered and takes no input.
@@ -194,7 +382,7 @@ impl eframe::App for App {
         }
         egui::Area::new(egui::Id::unique("notices"))
             .order(egui::Order::Tooltip)
-            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -12.0))
+            .anchor(Align2::RIGHT_BOTTOM, egui::vec2(-12.0, -44.0))
             .interactable(false)
             .show(&ctx, |ui| {
                 for notice in &self.notices {

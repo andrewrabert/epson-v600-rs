@@ -7,14 +7,17 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use epson_v600::scan::{ScanName, ScanNameError};
-use epson_v600::scanner::{Resolution, ScanSettings, Source};
-use esint_v600::driver::{ColorMode, GammaConfig, ScanConfig, ScanSource, V600Driver};
+use epson_v600::scanner::{
+    ActivePass, FinishedPass, PassKind, PassOutcome, PassStage, PreviewStrip, Resolution, ScanSettings,
+    ScannerStatus, Source,
+};
+use esint_v600::driver::{ColorMode, GammaConfig, ScanConfig, ScanSetupStage, ScanSource, V600Driver};
 use esint_v600::usb::UsbTransport;
 
 use crate::EMBEDDED_FIRMWARE;
@@ -29,10 +32,21 @@ use crate::usbfs::{UsbfsTransport, select_device};
 /// Fixed resolution used for bed preview passes.
 const PREVIEW_RESOLUTION: Resolution = Resolution::Dpi200;
 
+/// Minimum interval between incremental preview JPEG strip broadcasts while scanning.
+const PROGRESSIVE_STRIP_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Minimum interval between line-count progress updates.
+const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Capacity of the incremental preview strip broadcast channel.
+const STRIP_BROADCAST_CAPACITY: usize = 64;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 type TransportOpener =
     Arc<dyn Fn(Duration, Arc<AtomicBool>) -> Result<Box<dyn UsbTransport>, String> + Send + Sync>;
+
+type PassCompletion = tokio::sync::oneshot::Receiver<Result<Option<ScanName>, ScannerError>>;
 
 #[derive(Debug, Clone)]
 pub struct ScannerConfig {
@@ -49,6 +63,8 @@ pub struct ScannerConfig {
 pub enum ScannerError {
     #[error("the scanner is busy with another pass")]
     Busy,
+    #[error("the pass was cancelled")]
+    Cancelled,
     #[error("the scanner took longer than {0:?}")]
     TimedOut(Duration),
     #[error("scanner failed: {0}")]
@@ -59,10 +75,133 @@ pub enum ScannerError {
     Named(#[from] ScanNameError),
 }
 
+struct RunningPass {
+    active: ActivePass,
+    cancel: Arc<AtomicBool>,
+    /// Accumulated 8-bit RGB preview rows `0..preview_rows_ready` for late-joining clients.
+    preview_rgb: Vec<u8>,
+    preview_rows_ready: u32,
+}
+
+struct PassState {
+    next_id: u64,
+    running: Option<RunningPass>,
+    last: Option<FinishedPass>,
+}
+
+impl PassState {
+    fn snapshot(&self) -> ScannerStatus {
+        ScannerStatus {
+            active: self.running.as_ref().map(|r| r.active.clone()),
+            last: self.last.clone(),
+        }
+    }
+}
+
+impl Default for PassState {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            running: None,
+            last: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PassProgressUpdater {
+    id: u64,
+    state: Arc<Mutex<PassState>>,
+    cancel: Arc<AtomicBool>,
+    status_tx: tokio::sync::watch::Sender<ScannerStatus>,
+    strip_tx: tokio::sync::broadcast::Sender<Arc<PreviewStrip>>,
+}
+
+impl PassProgressUpdater {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn set_stage(&self, stage: PassStage) {
+        let snapshot = {
+            let mut state = self.state.lock().expect("pass state mutex poisoned");
+            if let Some(running) = &mut state.running
+                && running.active.id == self.id
+                && running.active.stage != PassStage::Cancelling
+            {
+                if running.active.stage == stage {
+                    return;
+                }
+                running.active.stage = stage;
+                Some(state.snapshot())
+            } else {
+                None
+            }
+        };
+        if let Some(status) = snapshot {
+            let _ = self.status_tx.send(status);
+        }
+    }
+
+    fn set_lines_done(&self, lines_done: u32) {
+        let snapshot = {
+            let mut state = self.state.lock().expect("pass state mutex poisoned");
+            if let Some(running) = &mut state.running
+                && running.active.id == self.id
+            {
+                let clamped = lines_done.min(running.active.total_lines);
+                if running.active.lines_done == clamped {
+                    return;
+                }
+                running.active.lines_done = clamped;
+                Some(state.snapshot())
+            } else {
+                None
+            }
+        };
+        if let Some(status) = snapshot {
+            let _ = self.status_tx.send(status);
+        }
+    }
+
+    fn publish_strip(
+        &self,
+        y: u32,
+        height: u32,
+        total_width: u32,
+        total_height: u32,
+        rgb: &[u8],
+        jpeg: Vec<u8>,
+    ) {
+        {
+            let mut state = self.state.lock().expect("pass state mutex poisoned");
+            if let Some(running) = &mut state.running
+                && running.active.id == self.id
+            {
+                running.preview_rgb.extend_from_slice(rgb);
+                running.preview_rows_ready = y + height;
+            } else {
+                return;
+            }
+        }
+        let _ = self.strip_tx.send(Arc::new(PreviewStrip {
+            pass_id: self.id,
+            total_width,
+            total_height,
+            y,
+            height,
+            jpeg,
+        }));
+    }
+}
+
 pub struct Scanner {
     config: ScannerConfig,
     lock: Arc<tokio::sync::Mutex<()>>,
-    preview: tokio::sync::RwLock<Option<Vec<u8>>>,
+    preview: Arc<tokio::sync::RwLock<Option<Vec<u8>>>>,
+    state: Arc<Mutex<PassState>>,
+    status_tx: tokio::sync::watch::Sender<ScannerStatus>,
+    strip_tx: tokio::sync::broadcast::Sender<Arc<PreviewStrip>>,
     open_transport: TransportOpener,
 }
 
@@ -209,38 +348,125 @@ impl Scanner {
             let transport = UsbfsTransport::open_device(&dev, usb_timeout, Some(cancel))?;
             Ok(Box::new(transport) as Box<dyn UsbTransport>)
         });
+        let (status_tx, _) = tokio::sync::watch::channel(ScannerStatus::default());
+        let (strip_tx, _) = tokio::sync::broadcast::channel(STRIP_BROADCAST_CAPACITY);
         Self {
             config,
             lock: Arc::new(tokio::sync::Mutex::new(())),
-            preview: tokio::sync::RwLock::new(None),
+            preview: Arc::new(tokio::sync::RwLock::new(None)),
+            state: Arc::new(Mutex::new(PassState::default())),
+            status_tx,
+            strip_tx,
             open_transport,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn with_transport(config: ScannerConfig, open_transport: TransportOpener) -> Self {
+        let (status_tx, _) = tokio::sync::watch::channel(ScannerStatus::default());
+        let (strip_tx, _) = tokio::sync::broadcast::channel(STRIP_BROADCAST_CAPACITY);
         Self {
             config,
             lock: Arc::new(tokio::sync::Mutex::new(())),
-            preview: tokio::sync::RwLock::new(None),
+            preview: Arc::new(tokio::sync::RwLock::new(None)),
+            state: Arc::new(Mutex::new(PassState::default())),
+            status_tx,
+            strip_tx,
             open_transport,
         }
+    }
+
+    /// Snapshot of any active pass and the most recently finished pass.
+    pub fn status(&self) -> ScannerStatus {
+        self.state.lock().expect("pass state mutex poisoned").snapshot()
+    }
+
+    /// Subscribe to live [`ScannerStatus`] updates (stage, lines, completion).
+    pub fn subscribe_status(&self) -> tokio::sync::watch::Receiver<ScannerStatus> {
+        self.status_tx.subscribe()
+    }
+
+    /// Subscribe to incremental progressive [`PreviewStrip`] broadcasts.
+    pub fn subscribe_strips(&self) -> tokio::sync::broadcast::Receiver<Arc<PreviewStrip>> {
+        self.strip_tx.subscribe()
+    }
+
+    /// Atomically snapshot status and, if a pass has already produced preview rows,
+    /// encode a single catch-up [`PreviewStrip`] covering `0..rows_ready`.
+    pub fn snapshot_for_ws(&self) -> (ScannerStatus, Option<PreviewStrip>) {
+        let (status, raw) = {
+            let state = self.state.lock().expect("pass state mutex poisoned");
+            let status = state.snapshot();
+            let raw = state.running.as_ref().and_then(|r| {
+                if r.preview_rows_ready == 0 {
+                    None
+                } else {
+                    Some((
+                        r.active.id,
+                        r.active.preview_width,
+                        r.active.preview_height,
+                        r.preview_rows_ready,
+                        r.preview_rgb.clone(),
+                    ))
+                }
+            });
+            (status, raw)
+        };
+        let strip = raw.and_then(|(pass_id, total_width, total_height, rows_ready, rgb)| {
+            encode_strip_jpeg(pass_id, total_width, total_height, 0, rows_ready, &rgb)
+        });
+        (status, strip)
+    }
+
+    /// Encode a single catch-up [`PreviewStrip`] covering all preview rows captured so far
+    /// for the active pass (used when a WebSocket client joins mid-scan or lags behind).
+    pub fn catchup_strip(&self) -> Option<PreviewStrip> {
+        self.snapshot_for_ws().1
+    }
+
+    /// Request cancellation of the active pass, if one is running. Idempotent.
+    pub fn cancel(&self) -> ScannerStatus {
+        let status = {
+            let mut state = self.state.lock().expect("pass state mutex poisoned");
+            if let Some(running) = &mut state.running {
+                running.cancel.store(true, Ordering::Relaxed);
+                running.active.stage = PassStage::Cancelling;
+                tracing::info!(pass_id = running.active.id, "cancellation requested");
+            }
+            state.snapshot()
+        };
+        let _ = self.status_tx.send(status.clone());
+        status
+    }
+
+    /// Starts a scan pass in the background and returns immediately with its [`ActivePass`].
+    pub fn start_scan(&self, settings: ScanSettings, archive: Archive) -> Result<ActivePass, ScannerError> {
+        let (active, _done) = self.spawn_pass(settings, PassKind::Scan, Some(archive))?;
+        Ok(active)
+    }
+
+    /// Starts a bed preview pass in the background and returns immediately with its [`ActivePass`].
+    pub fn start_preview(&self, settings: ScanSettings) -> Result<ActivePass, ScannerError> {
+        let (active, _done) = self.spawn_pass(settings, PassKind::Preview, None)?;
+        Ok(active)
     }
 
     /// Scans into the archive, writes its thumbnail and updates the in-memory bed preview,
     /// and returns the name of the scan created.
     pub async fn scan(&self, settings: &ScanSettings, archive: &Archive) -> Result<ScanName, ScannerError> {
-        let targets = PassTargets::Scan {
-            scans_dir: archive.scans_dir().to_path_buf(),
-            thumbnails_dir: archive.thumbnails_dir().to_path_buf(),
-        };
-        let name = self.run_pass(*settings, targets).await?;
+        let (_active, done) = self.spawn_pass(*settings, PassKind::Scan, Some(archive.clone()))?;
+        let name = done
+            .await
+            .map_err(|_| ScannerError::Driver("scanner task stopped unexpectedly".to_string()))??;
         Ok(name.expect("a scan pass always produces a ScanName"))
     }
 
     /// Scans a new bed preview at 200 DPI without keeping a scan in the archive.
     pub async fn preview(&self, settings: &ScanSettings) -> Result<(), ScannerError> {
-        self.run_pass(*settings, PassTargets::Preview).await.map(drop)
+        let (_active, done) = self.spawn_pass(*settings, PassKind::Preview, None)?;
+        done.await
+            .map_err(|_| ScannerError::Driver("scanner task stopped unexpectedly".to_string()))?
+            .map(drop)
     }
 
     /// The preview the last pass left, a JPEG kept in memory, if one exists.
@@ -252,54 +478,179 @@ impl Scanner {
         *self.preview.write().await = None;
     }
 
-    async fn run_pass(
+    fn spawn_pass(
         &self,
         settings: ScanSettings,
-        targets: PassTargets,
-    ) -> Result<Option<ScanName>, ScannerError> {
+        kind: PassKind,
+        archive: Option<Archive>,
+    ) -> Result<(ActivePass, PassCompletion), ScannerError> {
         let guard = self
             .lock
             .clone()
             .try_lock_owned()
             .map_err(|_| ScannerError::Busy)?;
 
-        let target_dpi = match targets {
-            PassTargets::Scan { .. } => resolution_dpi(settings.resolution),
-            PassTargets::Preview => resolution_dpi(PREVIEW_RESOLUTION),
+        let target_dpi = match kind {
+            PassKind::Scan => resolution_dpi(settings.resolution),
+            PassKind::Preview => resolution_dpi(PREVIEW_RESOLUTION),
         };
+        let (_, total_lines) = build_hw_scan_config(&settings, target_dpi);
+        let (_, _, pv_w, pv_h) = preview_rect(settings.area);
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let (active, initial_status) = {
+            let mut state = self.state.lock().expect("pass state mutex poisoned");
+            if state.running.is_some() {
+                return Err(ScannerError::Busy);
+            }
+            let id = state.next_id;
+            state.next_id += 1;
+            let active = ActivePass {
+                id,
+                kind,
+                area: settings.area,
+                stage: PassStage::Preparing,
+                lines_done: 0,
+                total_lines,
+                preview_width: pv_w,
+                preview_height: pv_h,
+            };
+            state.running = Some(RunningPass {
+                active: active.clone(),
+                cancel: Arc::clone(&cancel),
+                preview_rgb: Vec::with_capacity((pv_w as usize) * (pv_h as usize) * 3),
+                preview_rows_ready: 0,
+            });
+            (active, state.snapshot())
+        };
+        let _ = self.status_tx.send(initial_status);
+
+        let targets = match (&kind, &archive) {
+            (PassKind::Scan, Some(archive)) => PassTargets::Scan {
+                scans_dir: archive.scans_dir().to_path_buf(),
+                thumbnails_dir: archive.thumbnails_dir().to_path_buf(),
+            },
+            _ => PassTargets::Preview,
+        };
+
+        let id = active.id;
         let usb_timeout = self.config.usb_timeout;
         let scan_timeout = self.config.scan_timeout;
         let open_transport = Arc::clone(&self.open_transport);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_worker = Arc::clone(&cancel);
+        let preview = Arc::clone(&self.preview);
+        let state = Arc::clone(&self.state);
+        let status_tx = self.status_tx.clone();
+        let updater = PassProgressUpdater {
+            id,
+            state: Arc::clone(&state),
+            cancel: Arc::clone(&cancel),
+            status_tx: status_tx.clone(),
+            strip_tx: self.strip_tx.clone(),
+        };
 
-        let handle = tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            execute_pass_blocking(
-                &settings,
-                target_dpi,
-                targets,
-                usb_timeout,
-                &open_transport,
-                cancel_worker,
-            )
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let handle = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                execute_pass_blocking(
+                    &settings,
+                    target_dpi,
+                    targets,
+                    usb_timeout,
+                    &open_transport,
+                    updater,
+                )
+            });
+
+            let result = match tokio::time::timeout(scan_timeout, handle).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(join_err)) => Err(ScannerError::Driver(format!(
+                    "scanner worker panicked: {join_err}"
+                ))),
+                Err(_) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    Err(ScannerError::TimedOut(scan_timeout))
+                }
+            };
+
+            let (reply, outcome) = match result {
+                Ok((maybe_name, preview_jpeg)) => {
+                    *preview.write().await = Some(preview_jpeg);
+                    match (maybe_name, archive) {
+                        (Some(name), Some(archive)) => match archive.scan(&name).await {
+                            Ok(scan) => (Ok(Some(name)), PassOutcome::Scanned { scan }),
+                            Err(err) => {
+                                let message = err.to_string();
+                                (
+                                    Err(ScannerError::Driver(message.clone())),
+                                    PassOutcome::Failed { message },
+                                )
+                            }
+                        },
+                        _ => (Ok(None), PassOutcome::Previewed),
+                    }
+                }
+                Err(ScannerError::Cancelled) => {
+                    tracing::info!(pass_id = id, "pass cancelled");
+                    (Err(ScannerError::Cancelled), PassOutcome::Cancelled)
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    tracing::warn!(pass_id = id, error = %message, "pass failed");
+                    (Err(err), PassOutcome::Failed { message })
+                }
+            };
+
+            let final_status = {
+                let mut state = state.lock().expect("pass state mutex poisoned");
+                if state.running.as_ref().is_some_and(|r| r.active.id == id) {
+                    state.running = None;
+                }
+                state.last = Some(FinishedPass { id, kind, outcome });
+                state.snapshot()
+            };
+            let _ = status_tx.send(final_status);
+
+            let _ = done_tx.send(reply);
         });
 
-        match tokio::time::timeout(scan_timeout, handle).await {
-            Ok(Ok(Ok((name, preview_jpeg)))) => {
-                *self.preview.write().await = Some(preview_jpeg);
-                Ok(name)
-            }
-            Ok(Ok(Err(err))) => Err(err),
-            Ok(Err(join_err)) => Err(ScannerError::Driver(format!(
-                "scanner worker panicked: {join_err}"
-            ))),
-            Err(_) => {
-                cancel.store(true, Ordering::Relaxed);
-                Err(ScannerError::TimedOut(scan_timeout))
-            }
-        }
+        Ok((active, done_rx))
     }
+}
+
+fn encode_strip_jpeg(
+    pass_id: u64,
+    total_width: u32,
+    total_height: u32,
+    y: u32,
+    height: u32,
+    rgb: &[u8],
+) -> Option<PreviewStrip> {
+    if total_width == 0 || height == 0 {
+        return None;
+    }
+    let mut jpeg = Vec::new();
+    encode_jpeg_to_writer(
+        &mut jpeg,
+        rgb,
+        JpegOptions {
+            width: total_width,
+            height,
+            channels: 3,
+            quality: 75,
+            dpi: None,
+            icc_profile: None,
+        },
+    )
+    .ok()?;
+    Some(PreviewStrip {
+        pass_id,
+        total_width,
+        total_height,
+        y,
+        height,
+        jpeg,
+    })
 }
 
 fn execute_pass_blocking(
@@ -308,8 +659,12 @@ fn execute_pass_blocking(
     targets: PassTargets,
     usb_timeout: Duration,
     open_transport: &TransportOpener,
-    cancel: Arc<AtomicBool>,
+    updater: PassProgressUpdater,
 ) -> Result<(Option<ScanName>, Vec<u8>), ScannerError> {
+    if updater.is_cancelled() {
+        return Err(ScannerError::Cancelled);
+    }
+
     let now = Utc::now();
     let (hw_cfg, out_height) = build_hw_scan_config(settings, target_dpi);
     let out_width = hw_cfg.width;
@@ -336,9 +691,49 @@ fn execute_pass_blocking(
         "starting native V600 scan"
     );
 
-    let transport = open_transport(usb_timeout, Arc::clone(&cancel)).map_err(ScannerError::Driver)?;
-    let mut driver = V600Driver::open(transport, EMBEDDED_FIRMWARE).map_err(ScannerError::Driver)?;
-    let mut session = driver.start_scan(&hw_cfg).map_err(ScannerError::Driver)?;
+    let transport = open_transport(usb_timeout, Arc::clone(&updater.cancel)).map_err(|err| {
+        if updater.is_cancelled() {
+            ScannerError::Cancelled
+        } else {
+            ScannerError::Driver(err)
+        }
+    })?;
+    if updater.is_cancelled() {
+        return Err(ScannerError::Cancelled);
+    }
+    let mut driver = V600Driver::open(transport, EMBEDDED_FIRMWARE).map_err(|err| {
+        if updater.is_cancelled() {
+            ScannerError::Cancelled
+        } else {
+            ScannerError::Driver(err)
+        }
+    })?;
+    let mut session = driver
+        .start_scan_with_hooks(
+            &hw_cfg,
+            |stage| {
+                updater.set_stage(match stage {
+                    ScanSetupStage::Preparing => PassStage::Preparing,
+                    ScanSetupStage::WarmingUp => PassStage::WarmingUp,
+                    ScanSetupStage::Calibrating => PassStage::Calibrating,
+                });
+            },
+            || updater.is_cancelled(),
+        )
+        .map_err(|err| {
+            if updater.is_cancelled() {
+                ScannerError::Cancelled
+            } else {
+                ScannerError::Driver(err)
+            }
+        })?;
+
+    if updater.is_cancelled() {
+        let _ = session.cancel();
+        return Err(ScannerError::Cancelled);
+    }
+
+    updater.set_stage(PassStage::Scanning);
 
     // Prepare staged output files on the same filesystems as their final targets.
     let mut scan_stage = match &targets {
@@ -384,10 +779,28 @@ fn execute_pass_blocking(
     let mut row_rgb8 = Vec::with_capacity(out_width as usize * 3);
 
     let mut hw_y: u32 = 0;
-    while let Some(raw_line) = session.next_line().map_err(ScannerError::Driver)? {
-        if cancel.load(Ordering::Relaxed) {
+    let mut last_progress_at: Option<Instant> = None;
+    let mut last_strip_at: Option<Instant> = None;
+    let mut last_strip_y: u32 = 0;
+
+    loop {
+        if updater.is_cancelled() {
             let _ = session.cancel();
-            return Err(ScannerError::Driver("scan cancelled".to_string()));
+            return Err(ScannerError::Cancelled);
+        }
+        let Some(raw_line) = session.next_line().map_err(|err| {
+            if updater.is_cancelled() {
+                ScannerError::Cancelled
+            } else {
+                ScannerError::Driver(err)
+            }
+        })?
+        else {
+            break;
+        };
+        if updater.is_cancelled() {
+            let _ = session.cancel();
+            return Err(ScannerError::Cancelled);
         }
 
         unpack_u16_le(&raw_line, &mut raw_u16);
@@ -408,6 +821,40 @@ fn execute_pass_blocking(
                 thumb_resizer.push_rgb8_row(out_y, &row_rgb8);
                 encoder.write_row(&row_bytes).map_err(ScannerError::Driver)?;
             }
+
+            let lines_done = out_y + 1;
+            let finished_lines = lines_done >= out_height;
+            if finished_lines || last_progress_at.is_none_or(|t| t.elapsed() >= PROGRESS_UPDATE_INTERVAL) {
+                updater.set_lines_done(lines_done);
+                last_progress_at = Some(Instant::now());
+            }
+
+            let ready_rows = preview_resizer.ready_rows(lines_done);
+            if ready_rows > last_strip_y
+                && (finished_lines || last_strip_at.is_none_or(|t| t.elapsed() >= PROGRESSIVE_STRIP_INTERVAL))
+            {
+                let strip_h = ready_rows - last_strip_y;
+                let strip_rgb = preview_resizer.snapshot_row_range_rgb8(last_strip_y, ready_rows);
+                let mut jpeg = Vec::new();
+                if encode_jpeg_to_writer(
+                    &mut jpeg,
+                    &strip_rgb,
+                    JpegOptions {
+                        width: pv_w,
+                        height: strip_h,
+                        channels: 3,
+                        quality: 75,
+                        dpi: None,
+                        icc_profile: None,
+                    },
+                )
+                .is_ok()
+                {
+                    updater.publish_strip(last_strip_y, strip_h, pv_w, pv_h, &strip_rgb, jpeg);
+                    last_strip_y = ready_rows;
+                    last_strip_at = Some(Instant::now());
+                }
+            }
             Ok(())
         })?;
         hw_y += 1;
@@ -416,6 +863,13 @@ fn execute_pass_blocking(
     // Release the USB device as soon as pixel streaming ends.
     drop(session);
     drop(driver);
+
+    if updater.is_cancelled() {
+        return Err(ScannerError::Cancelled);
+    }
+
+    updater.set_lines_done(out_height);
+    updater.set_stage(PassStage::Saving);
 
     // Encode the bed preview JPEG in memory.
     let preview_rgb = preview_resizer.finish_rgb8();
@@ -437,6 +891,9 @@ fn execute_pass_blocking(
 
     // Finish and commit the archive scan + thumbnail if this was a scan pass.
     if let Some((scans_dir, thumbnails_dir, img_guard, thumb_guard, encoder, thumb_resizer)) = scan_stage {
+        if updater.is_cancelled() {
+            return Err(ScannerError::Cancelled);
+        }
         encoder.finish().map_err(ScannerError::Driver)?;
 
         let tw = thumb_resizer.dst_width();
@@ -457,6 +914,10 @@ fn execute_pass_blocking(
                 },
             )
             .map_err(ScannerError::Driver)?;
+        }
+
+        if updater.is_cancelled() {
+            return Err(ScannerError::Cancelled);
         }
 
         let name = pick_unique_scan_name(&scans_dir, now, format_extension(settings.format))?;
@@ -647,5 +1108,240 @@ mod tests {
         scanner.clear_preview().await;
         scanner.clear_preview().await;
         assert_eq!(scanner.preview_image().await, None);
+    }
+
+    /// Releases a boolean gate on drop so test panics never leave a worker thread blocked.
+    struct ReleaseOnDrop(Arc<AtomicBool>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Transport wrapper that gently paces post-`1E 47` bulk reads and pauses when `pause_now`
+    /// is raised, allowing deterministic mid-scan assertions and cancellation testing.
+    struct GatedTransport {
+        inner: VirtualV600,
+        scan_started: bool,
+        paused: bool,
+        pause_now: Arc<AtomicBool>,
+        notify_paused: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+        cancel: Arc<AtomicBool>,
+    }
+
+    impl UsbTransport for GatedTransport {
+        fn write_bulk(&mut self, data: &[u8]) -> Result<usize, String> {
+            if data == [0x1E, 0x47] {
+                self.scan_started = true;
+            }
+            HarnessUsb::write_bulk(&mut self.inner, data)
+        }
+        fn read_bulk(&mut self, buf: &mut [u8]) -> Result<usize, String> {
+            if self.scan_started && !self.release.load(Ordering::SeqCst) {
+                if self.pause_now.load(Ordering::SeqCst) && !self.paused {
+                    self.paused = true;
+                    self.notify_paused.store(true, Ordering::SeqCst);
+                    while !self.release.load(Ordering::SeqCst) && !self.cancel.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                } else if !self.cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            HarnessUsb::read_bulk(&mut self.inner, buf)
+        }
+    }
+
+    fn gated_scanner(
+        pause_now: Arc<AtomicBool>,
+        notify_paused: Arc<AtomicBool>,
+        release: Arc<AtomicBool>,
+    ) -> Scanner {
+        unsafe {
+            std::env::set_var("ESINT_NO_SLEEP", "1");
+        }
+        let config = ScannerConfig {
+            device: None,
+            usb_timeout: Duration::from_secs(30),
+            scan_timeout: Duration::from_secs(30),
+        };
+        let opener: TransportOpener = Arc::new(move |_timeout, cancel| {
+            let mut sc = ScanScenario::default_fbf("gated_test", 200, 128, 128);
+            sc.cold_boot = false;
+            sc.tpu_attached = true;
+            let vdev = VirtualV600::from_scenario(&sc);
+            Ok(Box::new(GatedTransport {
+                inner: vdev,
+                scan_started: false,
+                paused: false,
+                pause_now: Arc::clone(&pause_now),
+                notify_paused: Arc::clone(&notify_paused),
+                release: Arc::clone(&release),
+                cancel,
+            }) as Box<dyn UsbTransport>)
+        });
+        Scanner::with_transport(config, opener)
+    }
+
+    async fn wait_for(timeout: Duration, mut pred: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !pred() {
+            assert!(start.elapsed() < timeout, "timed out waiting for condition");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn active_scan_streams_incremental_strips_catchup_and_rejects_concurrent_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = test_archive(&dir);
+        let pause_now = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let _guard = ReleaseOnDrop(Arc::clone(&release));
+        let scanner = gated_scanner(Arc::clone(&pause_now), Arc::clone(&paused), Arc::clone(&release));
+        let mut strip_rx = scanner.subscribe_strips();
+
+        let settings = ScanSettings {
+            area: ScanArea::clamped(Source::Flatbed, 5.0, 10.0, 80.0, 120.0),
+            mode: Mode::Color,
+            depth: Depth::Bits8,
+            resolution: Resolution::Dpi200,
+            format: Format::Png,
+            gamma_correction: GammaCorrection::Gamma2_2,
+            color_correction: ColorCorrection::Yes,
+            color_space: ColorSpace::SrgbIec61966,
+        };
+
+        let active = scanner.start_scan(settings, archive.clone()).unwrap();
+        assert_eq!(active.kind, PassKind::Scan);
+        assert_eq!(active.area, settings.area);
+        assert!(active.total_lines > 0);
+        assert!(active.preview_width > 0 && active.preview_height > 0);
+
+        // Concurrent pass must be rejected while busy.
+        assert!(matches!(scanner.start_preview(settings), Err(ScannerError::Busy)));
+
+        // Wait for the first incremental strip, then pause the transport mid-scan.
+        let first_strip = tokio::time::timeout(Duration::from_secs(5), strip_rx.recv())
+            .await
+            .expect("timed out waiting for first strip")
+            .expect("strip channel closed");
+        assert_eq!(first_strip.pass_id, active.id);
+        assert_eq!(first_strip.y, 0);
+        assert!(first_strip.height > 0);
+        assert_eq!(&first_strip.jpeg[0..2], &[0xFF, 0xD8]);
+
+        pause_now.store(true, Ordering::SeqCst);
+        wait_for(Duration::from_secs(5), || paused.load(Ordering::SeqCst)).await;
+
+        // Simulate a newly opened / reloaded client joining mid-scan via snapshot_for_ws().
+        let (mid, catchup) = scanner.snapshot_for_ws();
+        let mid_active = mid.active.as_ref().expect("pass should still be active");
+        assert_eq!(mid_active.id, active.id);
+        assert_eq!(mid_active.stage, PassStage::Scanning);
+        assert!(mid_active.lines_done > 0);
+
+        let catchup = catchup.expect("catch-up strip should exist mid-scan");
+        assert_eq!(catchup.pass_id, active.id);
+        assert_eq!(catchup.y, 0);
+        assert!(catchup.height >= first_strip.height);
+        assert!(catchup.height < catchup.total_height);
+        assert_eq!(&catchup.jpeg[0..2], &[0xFF, 0xD8]);
+
+        // Unblock the scan and verify all strips tile contiguously to total_height.
+        release.store(true, Ordering::SeqCst);
+        wait_for(Duration::from_secs(5), || scanner.status().active.is_none()).await;
+
+        let mut strips = vec![first_strip];
+        while let Ok(strip) = strip_rx.try_recv() {
+            strips.push(strip);
+        }
+        assert!(strips.len() >= 2, "expected multiple incremental strips");
+        let mut expected_y = 0;
+        for strip in &strips {
+            assert_eq!(strip.pass_id, active.id);
+            assert_eq!(strip.y, expected_y);
+            assert_eq!(&strip.jpeg[0..2], &[0xFF, 0xD8]);
+            expected_y += strip.height;
+        }
+        assert_eq!(expected_y, active.preview_height);
+
+        let done = scanner.status();
+        assert!(done.active.is_none());
+        let last = done.last.expect("completed pass should be recorded");
+        assert_eq!(last.id, active.id);
+        assert_eq!(last.kind, PassKind::Scan);
+        match last.outcome {
+            PassOutcome::Scanned { scan } => {
+                assert!(scan.name.as_str().ends_with(".png"));
+                assert_eq!(archive.scans().await.unwrap().len(), 1);
+            }
+            other => panic!("expected Scanned outcome, got {other:?}"),
+        }
+        assert!(scanner.preview_image().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_scan_aborts_cleanly_preserves_preview_and_leaves_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = test_archive(&dir);
+        let pause_now = Arc::new(AtomicBool::new(false));
+        let paused = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(true));
+        let _guard = ReleaseOnDrop(Arc::clone(&release));
+        let scanner = gated_scanner(Arc::clone(&pause_now), Arc::clone(&paused), Arc::clone(&release));
+
+        let settings = ScanSettings {
+            area: ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 80.0, 120.0),
+            mode: Mode::Color,
+            depth: Depth::Bits8,
+            resolution: Resolution::Dpi200,
+            format: Format::Tiff,
+            gamma_correction: GammaCorrection::Gamma2_2,
+            color_correction: ColorCorrection::Yes,
+            color_space: ColorSpace::SrgbIec61966,
+        };
+
+        // First run a preview to populate the stored bed preview.
+        scanner.preview(&settings).await.unwrap();
+        let original_preview = scanner.preview_image().await.unwrap();
+
+        // Arm the gate and start a scan, then cancel once mid-scan.
+        paused.store(false, Ordering::SeqCst);
+        pause_now.store(true, Ordering::SeqCst);
+        release.store(false, Ordering::SeqCst);
+        let active = scanner.start_scan(settings, archive.clone()).unwrap();
+
+        wait_for(Duration::from_secs(5), || paused.load(Ordering::SeqCst)).await;
+
+        let cancelling = scanner.cancel();
+        assert_eq!(
+            cancelling.active.as_ref().map(|p| p.stage),
+            Some(PassStage::Cancelling)
+        );
+
+        wait_for(Duration::from_secs(5), || scanner.status().active.is_none()).await;
+
+        let after = scanner.status();
+        assert!(after.active.is_none());
+        let last = after.last.expect("cancelled pass should be recorded");
+        assert_eq!(last.id, active.id);
+        assert_eq!(last.outcome, PassOutcome::Cancelled);
+
+        // No scan file saved, and previous preview is preserved.
+        assert!(archive.scans().await.unwrap().is_empty());
+        assert_eq!(
+            scanner.preview_image().await.as_deref(),
+            Some(original_preview.as_slice())
+        );
+
+        // A subsequent scan works normally after cancellation.
+        pause_now.store(false, Ordering::SeqCst);
+        release.store(true, Ordering::SeqCst);
+        let name = scanner.scan(&settings, &archive).await.unwrap();
+        assert_eq!(archive.scans().await.unwrap().len(), 1);
+        assert_eq!(archive.scans().await.unwrap()[0].name, name);
     }
 }
