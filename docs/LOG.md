@@ -212,3 +212,16 @@ Eliminate the external `scanservjs-epsonv600-scanimage` Python/`scanimage`/`pyvi
 
 ### Verification
 - `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just test` (27/27 tests), `just machete`, `just build`, `epson-v600-rs {--help, server --help, ui --help}`, and `just web-build` (`trunk build --release`): **PASS**.
+
+
+---
+
+## 2026-12-30 — Embed Built Web UI Inside `epson-v600-rs` Binary
+
+### What Was Done
+- Added `crates/server/build.rs` to automatically build the `crates/ui` WASM web bundle via `trunk build --release` (using a dedicated `target/web-ui-cargo` target dir so nested Cargo never deadlocks and caches wasm artifacts across debug/release builds, with `EPSON_V600_WEB_UI_DIR` override) and generate `WEB_UI_ASSETS` via `include_bytes!`.
+- Replaced `tower_http::services::ServeDir` in `crates/server/src/api.rs` with an in-memory fallback handler serving the embedded assets with `mime_guess` `Content-Type` and `Cache-Control` (`no-cache` for `index.html`, `public, max-age=31536000, immutable` for hashed `.js`/`.wasm` assets), and dropped `tower-http`'s `"fs"` feature.
+- Removed `server.ui_dir` from `Config` (`crates/server/src/lib.rs`) and `config.example.toml`, and updated `justfile`, `AGENTS.md`, and `epson-v600-rs --help`.
+
+### Verification
+- `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just test`, `just machete`, and `just build`: **PASS**.

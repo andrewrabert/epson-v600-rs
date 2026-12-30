@@ -36,8 +36,6 @@ struct Config {
 struct Server {
     host: IpAddr,
     port: u16,
-    /// The directory the built web UI is served from.
-    ui_dir: PathBuf,
 }
 
 #[serde_as]
@@ -98,7 +96,7 @@ pub fn run(config_path: PathBuf) -> Result<(), ServerError> {
             archive: config.archive,
             scanner,
         });
-        axum::serve(listener, api::router(appliance, &config.server.ui_dir))
+        axum::serve(listener, api::router(appliance))
             .await
             .map_err(ServerError::Serve)
     })

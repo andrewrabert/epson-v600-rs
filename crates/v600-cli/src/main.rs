@@ -30,7 +30,7 @@ use serde::Serialize;
     version,
     about = "Epson Perfection V600 Photo (GT-X820) appliance server, desktop UI, and CLI",
     long_about = "Single-binary Rust appliance server, desktop UI, and CLI for the Epson Perfection V600 Photo (GT-X820, USB 04b8:013a).\n\
-                  Embeds esfwA1.bin and ICC profiles, speaking 0x1B/0x1E USB Bulk directly via Linux usbdevfs — no SANE or libusb required."
+                  Embeds esfwA1.bin, ICC profiles, and the web UI, speaking 0x1B/0x1E USB Bulk directly via Linux usbdevfs — no SANE or libusb required."
 )]
 struct Cli {
     /// USB device selector: BUS:ADDR (e.g. 001:008) or /dev/bus/usb/BBB/DDD
@@ -55,7 +55,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Run the appliance HTTP server (serves the API and built web UI)
+    /// Run the appliance HTTP server (serves the API and embedded web UI)
     Server {
         /// Path to the config file
         #[arg(short, long, default_value = "/etc/epson-v600/config.toml")]

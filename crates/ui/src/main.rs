@@ -1,4 +1,4 @@
-//! The browser entry point for `trunk` (`just web-build`).
+//! The browser entry point for `trunk` (built and embedded into `epson-v600-rs` by `crates/server/build.rs`).
 //! For the desktop window, run `epson-v600-rs ui`.
 
 #[cfg(not(target_arch = "wasm32"))]

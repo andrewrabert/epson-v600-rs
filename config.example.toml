@@ -1,8 +1,6 @@
 [server]
 host = "::"
 port = 80
-# The built web UI: the output of `just web-build`.
-ui_dir = "/usr/share/webapps/epson-v600"
 
 [archive]
 scans = "/data/scans"

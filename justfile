@@ -1,6 +1,6 @@
 set default-list := true
 
-# Build the single `epson-v600-rs` binary (CLI, server, and desktop UI)
+# Build the single `epson-v600-rs` binary (CLI, server with embedded web UI, and desktop UI)
 build:
     cargo build
 
@@ -19,7 +19,7 @@ web-setup:
     cargo install --locked trunk
     rustup target add wasm32-unknown-unknown
 
-# Build the web UI into dist/, for the server to serve as its ui_dir
+# Build the standalone web UI into dist/ (normally built and embedded automatically by `cargo build`)
 web-build:
     cd crates/ui && trunk build --release --dist {{justfile_directory()}}/dist
 
