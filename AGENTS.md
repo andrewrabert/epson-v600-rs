@@ -21,6 +21,11 @@ the UI it serves. A Rust and egui rewrite of scanservjs-epsonv600 (Vue UI, axum 
 - `crates/ui`: `epson-v600-ui`, the egui UI, built for the browser (wasm, trunk) and the desktop.
     - `appliance`: `Appliance`, the typed edge to the server's API; answers arrive as `Reply`s
     - `scan_page`, `scans_page`: the pages; `app`: the window around them
+- `crates/esint-v600`: clean-room zero-dependency Rust driver and `libesintA1` C-ABI reimplementation (`cdylib` + `rlib`) speaking the scanner's `0x1B`/`0x1E` USB Bulk protocol directly.
+- `crates/v600-cli`: standalone single-binary Rust CLI (`v600`) with embedded `esfwA1.bin` firmware talking directly over Linux `usbdevfs` (no SANE or `libusb`).
+- `crates/v600-harness`: isolated differential test harness (`v600-harness`) and `VirtualV600` device emulator comparing Rust implementations against `blobs/libesintA1.so.2.0.1`.
+- `docs/spec`: reverse-engineered GT-X820 / Epson V600 protocol, timing, calibration, shading, and image-pipeline specification plus `tables.json`; `docs/LOG.md` records the RE engineering log.
+- `blobs/`: `esfwA1.bin` S1C33 device firmware and original `libesintA1.so.2.0.1` reference blob for differential testing.
 
 ## Domain
 | Term | Type | Notes |

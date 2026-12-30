@@ -1,0 +1,21 @@
+[package]
+name = "v600-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone single-binary Rust CLI for the Epson Perfection V600 Photo (GT-X820) with embedded firmware and no SANE/libusb dependency"
+
+[[bin]]
+name = "v600"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true, features = ["wrap_help"] }
+ctrlc = "3.5"
+esint-v600 = { workspace = true }
+png = "0.18"
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+v600-harness = { workspace = true }

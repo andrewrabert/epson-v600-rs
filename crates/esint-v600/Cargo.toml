@@ -1,0 +1,12 @@
+[package]
+name = "esint-v600"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room zero-dependency Rust reimplementation of Epson Perfection V600 (GT-X820) libesintA1"
+
+[lib]
+name = "esint_v600"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]

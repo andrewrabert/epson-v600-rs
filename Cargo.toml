@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/epson-v600", "crates/server", "crates/ui"]
+members = [
+    "crates/epson-v600",
+    "crates/esint-v600",
+    "crates/server",
+    "crates/ui",
+    "crates/v600-cli",
+    "crates/v600-harness",
+]
 
 [workspace.package]
 version = "0.1.0-dev"
@@ -9,6 +16,8 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 epson-v600 = { path = "crates/epson-v600" }
+esint-v600 = { path = "crates/esint-v600" }
+v600-harness = { path = "crates/v600-harness" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std", "wasmbind"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
