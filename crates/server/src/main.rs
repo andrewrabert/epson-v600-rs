@@ -10,11 +10,12 @@ use serde_with::{DisplayFromStr, serde_as};
 
 use crate::api::Appliance;
 use crate::archive::Archive;
-use crate::scanimage::Scanimage;
+use crate::scanner::{Scanner, ScannerConfig};
 
 mod api;
 mod archive;
-mod scanimage;
+mod imaging;
+mod scanner;
 
 #[derive(Parser)]
 #[command(name = epson_v600::APP_NAME, version = epson_v600::APP_VERSION)]
@@ -29,7 +30,7 @@ struct Cli {
 struct Config {
     server: Server,
     archive: Archive,
-    scanimage: Scanimage,
+    scanner: ScannerConfig,
     log: Log,
 }
 
@@ -56,6 +57,8 @@ enum ServerError {
     ReadConfig { path: PathBuf, source: std::io::Error },
     #[error("invalid config {}: {source}", path.display())]
     ParseConfig { path: PathBuf, source: toml::de::Error },
+    #[error("cannot initialize scanner: {0}")]
+    InitScanner(std::io::Error),
     #[error("cannot listen on {address}: {source}")]
     Listen {
         address: SocketAddr,
@@ -79,6 +82,8 @@ async fn main() -> Result<(), ServerError> {
 
     tracing_subscriber::fmt().with_max_level(config.log.level).init();
 
+    let scanner = Scanner::new(config.scanner).map_err(ServerError::InitScanner)?;
+
     let address = SocketAddr::new(config.server.host, config.server.port);
     let listener = tokio::net::TcpListener::bind(address)
         .await
@@ -87,9 +92,22 @@ async fn main() -> Result<(), ServerError> {
 
     let appliance = Arc::new(Appliance {
         archive: config.archive,
-        scanimage: config.scanimage,
+        scanner,
     });
     axum::serve(listener, api::router(appliance, &config.server.ui_dir))
         .await
         .map_err(ServerError::Serve)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_parses() {
+        let raw = include_str!("../../../config.example.toml");
+        let parsed: Config = toml::from_str(raw).expect("config.example.toml must parse cleanly");
+        assert_eq!(parsed.server.port, 80);
+        assert_eq!(parsed.scanner.timeout_secs, 600);
+    }
 }

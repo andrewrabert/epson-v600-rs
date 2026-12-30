@@ -16,11 +16,11 @@ use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 
 use crate::archive::{Archive, ArchiveError};
-use crate::scanimage::{Scanimage, ScanimageError};
+use crate::scanner::{Scanner, ScannerError};
 
 pub struct Appliance {
     pub archive: Archive,
-    pub scanimage: Scanimage,
+    pub scanner: Scanner,
 }
 
 /// Why a request was not carried out. The response body is the reason, as plain text.
@@ -29,15 +29,15 @@ enum ApiError {
     #[error(transparent)]
     Archive(#[from] ArchiveError),
     #[error(transparent)]
-    Scanimage(#[from] ScanimageError),
+    Scanner(#[from] ScannerError),
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = match &self {
             Self::Archive(ArchiveError::Missing(_)) => StatusCode::NOT_FOUND,
-            Self::Archive(ArchiveError::Taken(_)) => StatusCode::CONFLICT,
-            Self::Archive(ArchiveError::Io(_)) | Self::Scanimage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Archive(ArchiveError::Taken(_)) | Self::Scanner(ScannerError::Busy) => StatusCode::CONFLICT,
+            Self::Archive(ArchiveError::Io(_)) | Self::Scanner(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         tracing::warn!("{status}: {self}");
         (status, self.to_string()).into_response()
@@ -66,7 +66,7 @@ async fn scan(
     State(appliance): State<Arc<Appliance>>,
     Json(settings): Json<ScanSettings>,
 ) -> Result<Json<Scan>, ApiError> {
-    let name = appliance.scanimage.scan(&settings).await?;
+    let name = appliance.scanner.scan(&settings, &appliance.archive).await?;
     Ok(Json(appliance.archive.scan(&name).await?))
 }
 
@@ -117,7 +117,7 @@ async fn thumbnail(
 
 /// Answers with the preview of the bed, or with no content when none is kept.
 async fn preview_image(State(appliance): State<Arc<Appliance>>) -> Result<Response, ApiError> {
-    Ok(match appliance.scanimage.preview_image().await? {
+    Ok(match appliance.scanner.preview_image().await? {
         Some(jpeg) => ([(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
     })
@@ -127,11 +127,11 @@ async fn preview(
     State(appliance): State<Arc<Appliance>>,
     Json(settings): Json<ScanSettings>,
 ) -> Result<StatusCode, ApiError> {
-    appliance.scanimage.preview(&settings).await?;
+    appliance.scanner.preview(&settings).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn clear_preview(State(appliance): State<Arc<Appliance>>) -> Result<StatusCode, ApiError> {
-    appliance.scanimage.clear_preview().await?;
+    appliance.scanner.clear_preview().await?;
     Ok(StatusCode::NO_CONTENT)
 }

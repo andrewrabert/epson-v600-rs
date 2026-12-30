@@ -173,3 +173,27 @@ Build a self-contained single-binary Rust CLI (`v600`) that embeds `esfwA1.bin`,
 ### Verification
 - `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just test` (22 tests across all crates), and `just machete`: **PASS**.
 - `ESINT_NO_SLEEP=1 ./target/release/v600-harness diff-so --max-diff 0 ./target/release/libesint_v600.so full`: **141/141 PASS** (`max_diff=0`, `mae=0.0000`).
+
+
+---
+
+## 2026-12-30 — Native In-Process Rust Scanner & Pure-Rust ICC/Imaging Pipeline in `epson-v600-server`
+
+### Goal
+Eliminate the external `scanservjs-epsonv600-scanimage` Python/`scanimage`/`pyvips`/`cjpegli`/`cjxl`/`tiffset` subprocess chain from `epson-v600-server` by calling `v600-cli` + `esint-v600` natively in-process while keeping `crates/ui` and `crates/epson-v600` wire types unchanged and preserving full ICC color management.
+
+### What Was Done
+- **ICC profiles (`blobs/icc/`)**: Copied all 7 scanner & color-space ICC v2 profiles from `epson-v600:/data/icc/` (`color_correction/{Reflective,Transparent,Reflective 3D,Kodachrome}.icc`, `color_space/{Adobe RGB (1998),EPSON sRGB,sRGB IEC61966-2.1}.icc`) and embedded them directly into `epson-v600-server`.
+- **Shared `v600-cli` library (`crates/v600-cli/src/{lib.rs,image.rs,main.rs}`)**:
+  - Exposed `usbfs`, `image`, and `EMBEDDED_FIRMWARE` as a library target so `epson-v600-server` reuses the exact same `usbdevfs` transport, embedded `esfwA1.bin` firmware, and streaming writers.
+  - Added `ImageMetadata` (`Make`, `Model`, `Software`, `DateTime`, TIFF tag `34675` `ICCProfile`, and PNG `iCCP` chunks) to `TiffStreamWriter` and `PngStreamWriter`.
+- **Pure-Rust imaging & color management (`crates/server/src/imaging.rs`)**:
+  - 16-bit gamma LUT (`1.0`..`2.8`), 16-bit ICC color transforms via pure-Rust `moxcms` (`RelativeColorimetric`), and `Color` / `Gray` / `Binary` + 8/16-bit conversion.
+  - Constant-memory vertical linear resampling (handling TPU @ 200 dpi via 200×240 hardware capture) and on-the-fly streaming box-filter downsampling for archive thumbnails (`<= 128 px` JPEG) and `868 × 1195` bed preview JPEGs positioned on the flatbed canvas.
+  - Pure-Rust encoders for all 5 formats: streaming TIFF/BigTIFF, PNG, and PPM (`v600-cli`), JPEG (`jpeg-encoder` with embedded ICC `APP2` + DPI), and lossless JPEG XL (`zune-jpegxl` with sRGB / Adobe RGB color encoding).
+- **Native USB scanner orchestration (`crates/server/src/{scanner.rs,api.rs,archive.rs,main.rs}`, `config.example.toml`, `AGENTS.md`)**:
+  - Removed `crates/server/src/scanimage.rs` and `tokio`'s `process` feature; replaced `[scanimage]` config with `[scanner]` (optional `device` and `firmware` overrides, `timeout_secs`, `preview_resolution`, `preview`).
+  - Serialized physical USB access behind a mutex (`409 Conflict` when busy) inside `spawn_blocking`, with timeout cancellation (`1E 18`) and atomic `.staging` file commits.
+
+### Verification
+- `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just test` (27 tests across all workspace crates, including end-to-end `VirtualV600` cold-boot Flatbed/TPU scans, all embedded ICC profile pairs, all 5 output formats, and `config.example.toml` parsing), and `just machete`: **PASS**.

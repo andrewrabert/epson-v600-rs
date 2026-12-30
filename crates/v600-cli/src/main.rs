@@ -4,9 +4,6 @@
 //! (`/dev/bus/usb`) using the clean-room `esint-v600` driver — no SANE, no `epkowa`,
 //! no `libesintA1.so`, and no `libusb` required.
 
-mod image;
-mod usbfs;
-
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -22,12 +19,10 @@ use esint_v600::driver::{
     ManualExposure, ScanConfig, ScanSource, TPU_MAX_HEIGHT_IN, TPU_MAX_WIDTH_IN, V600Driver,
 };
 use esint_v600::tables::AFE_GAIN_LUT_X1000;
-use image::{ImageFormat, ImageSpec, StreamingImageWriter};
 use serde::Serialize;
-use usbfs::{UsbfsTransport, discover_v600_devices, select_device};
-
-/// Embedded `esfwA1.bin` S1C33 firmware (65,793 bytes).
-pub const EMBEDDED_FIRMWARE: &[u8] = include_bytes!("../../../blobs/esfwA1.bin");
+use v600_cli::EMBEDDED_FIRMWARE;
+use v600_cli::image::{ImageFormat, ImageSpec, StreamingImageWriter};
+use v600_cli::usbfs::{UsbfsTransport, discover_v600_devices, select_device};
 
 #[derive(Parser, Debug)]
 #[command(

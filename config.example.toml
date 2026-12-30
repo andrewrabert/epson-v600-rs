@@ -8,12 +8,15 @@ ui_dir = "/usr/share/webapps/epson-v600"
 scans = "/data/scans"
 thumbnails = "/data/thumbnails"
 
-[scanimage]
-command = "/usr/bin/scanservjs-epsonv600-scanimage"
+[scanner]
+# Optional USB device selector (BUS:ADDR or /dev/bus/usb/BBB/DDD); omit to auto-detect.
+# device = "001:008"
+# Optional external esfwA1.bin firmware path; omit to use the embedded firmware.
+# firmware = "/usr/share/epson-v600/esfwA1.bin"
 timeout_secs = 600
 preview_resolution = "200"
-# Where the command leaves its preview of the bed.
-preview = "/tmp/scanservjs-epsonv600/preview/preview.jpg"
+# Where the last preview of the bed is kept.
+preview = "/tmp/epson-v600/preview/preview.jpg"
 
 [log]
 level = "info"

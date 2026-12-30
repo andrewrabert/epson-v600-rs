@@ -16,7 +16,8 @@ the UI it serves. A Rust and egui rewrite of scanservjs-epsonv600 (Vue UI, axum 
     - `scan`: `ScanName`, `Scan`
 - `crates/server`: `epson-v600-server`, the appliance's HTTP server (axum).
     - `archive`: `Archive`, the scans on disk beside their thumbnails
-    - `scanimage`: `Scanimage`, the typed edge to the external scanimage command
+    - `scanner`: `Scanner`, native Rust USB driver over `v600-cli`/`esint-v600` (no subprocess)
+    - `imaging`: pure-Rust gamma, embedded ICC color management (`moxcms`), thumbnails/previews, and TIFF/PNG/PPM/JPEG/JXL encoders
     - `api`: the routes under `/api/v1` and the web UI served beside them
 - `crates/ui`: `epson-v600-ui`, the egui UI, built for the browser (wasm, trunk) and the desktop.
     - `appliance`: `Appliance`, the typed edge to the server's API; answers arrive as `Reply`s
@@ -25,7 +26,7 @@ the UI it serves. A Rust and egui rewrite of scanservjs-epsonv600 (Vue UI, axum 
 - `crates/v600-cli`: standalone single-binary Rust CLI (`v600`) with embedded `esfwA1.bin` firmware talking directly over Linux `usbdevfs` (no SANE or `libusb`).
 - `crates/v600-harness`: isolated differential test harness (`v600-harness`) and `VirtualV600` device emulator comparing Rust implementations against `blobs/libesintA1.so.2.0.1`.
 - `docs/spec`: reverse-engineered GT-X820 / Epson V600 protocol, timing, calibration, shading, and image-pipeline specification plus `tables.json`; `docs/LOG.md` records the RE engineering log.
-- `blobs/`: `esfwA1.bin` S1C33 device firmware and original `libesintA1.so.2.0.1` reference blob for differential testing.
+- `blobs/`: `esfwA1.bin` S1C33 device firmware, `icc/` scanner & color-space ICC profiles, and original `libesintA1.so.2.0.1` reference blob for differential testing.
 
 ## Domain
 | Term | Type | Notes |
@@ -34,7 +35,7 @@ the UI it serves. A Rust and egui rewrite of scanservjs-epsonv600 (Vue UI, axum 
 | Bed | `Bed` | the glass a source can read, in millimetres |
 | Scan area | `ScanArea` | carries its source and always lies on that source's bed |
 | Scan settings | `ScanSettings` | everything a scan is made with |
-| Pass | `Scanimage::scan`, `Scanimage::preview` | one run of the scanner |
+| Pass | `Scanner::scan`, `Scanner::preview` | one run of the scanner |
 | Preview | JPEG | the picture of the flatbed's glass the last pass left; one at a time |
 | Scan | `Scan`, named by `ScanName` | a file in the archive |
 | Archive | `Archive` | the scans and their thumbnails |
@@ -42,12 +43,12 @@ the UI it serves. A Rust and egui rewrite of scanservjs-epsonv600 (Vue UI, axum 
 
 ## Key decisions
 - The scanner's options are spelled as the scanner spells them (`"Transparency Unit"`, `"400"`,
-  `"jpeg-xl"`) in the UI, on the wire and on the scanimage command line: one spelling per option,
-  declared on its enum.
+  `"jpeg-xl"`) in the UI and on the wire: one spelling per option, declared on its enum.
 - A value that would be a bug cannot be built: a `ScanArea` off its bed or a `ScanName` that leaves
   the archive fails to parse at the edge (JSON body, URL path, text field), so nothing inward checks.
-- The server never drives the scanner itself. The scanimage command does the scanning and image
-  processing, names the scan, and writes the scan, its thumbnail and the preview.
+- The server drives the scanner natively in-process using `esint-v600` + `v600-cli` (`usbdevfs`,
+  embedded `esfwA1.bin` firmware, and embedded `blobs/icc/` profiles), streaming rows through
+  pure-Rust post-processing and image encoders with no subprocesses.
 - The UI never waits on the appliance: `Appliance` owns both ends of the channel its replies
   arrive on, and the window is covered while a reply is awaited.
 - The web page is served by the appliance, so it finds the appliance at its own origin; the desktop

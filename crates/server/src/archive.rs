@@ -1,7 +1,7 @@
 //! The archive: the scans kept on disk, each beside its thumbnail of the same name.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use epson_v600::scan::{Scan, ScanName};
 use serde::Deserialize;
@@ -34,6 +34,14 @@ impl ArchiveError {
 }
 
 impl Archive {
+    pub fn scans_dir(&self) -> &Path {
+        &self.scans
+    }
+
+    pub fn thumbnails_dir(&self) -> &Path {
+        &self.thumbnails
+    }
+
     /// Every scan, newest first. A file whose name is no scan name is not a scan.
     pub async fn scans(&self) -> Result<Vec<Scan>, ArchiveError> {
         let mut scans = Vec::new();
