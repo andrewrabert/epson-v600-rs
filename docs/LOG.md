@@ -239,3 +239,16 @@ Eliminate the external `scanservjs-epsonv600-scanimage` Python/`scanimage`/`pyvi
 
 ### Verification
 - `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just test`, `just machete`, and `just build`: **PASS**.
+
+
+---
+
+## 2026-12-30 — Ditch `trunk` and Inline Web UI into Single Self-Contained HTML Document
+
+### What Was Done
+- Replaced `trunk` in `crates/server/build.rs` with direct `cargo build --release -p epson-v600-ui --bin epson-v600-ui --target wasm32-unknown-unknown` (`opt-level="z"`, `panic="abort"`, `strip=true`) + in-process `wasm-bindgen-cli-support` + `base64` (matching `../noted`), generating a single inlined JS+WASM module (`epson_v600_ui.module.js`) with zero external JS snippets.
+- Replaced multi-asset serving in `crates/server/src/api.rs` with a single `Html(DOCUMENT)` served at `/`, embedding the HTML shell, `<canvas id="canvas">`, JS bindings, and base64-encoded WASM in one HTTP response.
+- Removed `crates/ui/index.html`, `just web-build`, and `/dist` from `.gitignore`; pinned `wasm-bindgen = "=0.2.131"` to match `wasm-bindgen-cli-support = "=0.2.131"`.
+
+### Verification
+- `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just test`, `just machete`, and `just build`: **PASS**.

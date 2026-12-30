@@ -14,14 +14,9 @@ server *args:
 ui *args:
     cargo run -p v600-cli -- ui "$@"
 
-# Install the web build tool
+# Install the wasm32 target required to build the embedded web UI
 web-setup:
-    cargo install --locked trunk
     rustup target add wasm32-unknown-unknown
-
-# Build the standalone web UI into dist/ (normally built and embedded automatically by `cargo build`)
-web-build:
-    cd crates/ui && trunk build --release --dist {{justfile_directory()}}/dist
 
 # Run tests, optionally filtered by name
 [positional-arguments]

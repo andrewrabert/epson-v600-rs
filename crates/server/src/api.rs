@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path as Named, State};
-use axum::http::{StatusCode, Uri, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use epson_v600::scan::{Scan, ScanName};
@@ -16,7 +16,25 @@ use tower_http::trace::TraceLayer;
 use crate::archive::{Archive, ArchiveError};
 use crate::scanner::{Scanner, ScannerError};
 
-include!(concat!(env!("OUT_DIR"), "/web_ui_assets.rs"));
+const DOCUMENT: &str = concat!(
+    r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Epson Perfection V600 Photo</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#1b1b1b}canvas{display:block;width:100%;height:100%}</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<script type="module">
+"#,
+    include_str!(concat!(env!("OUT_DIR"), "/epson_v600_ui.module.js")),
+    r#"
+</script>
+</body>
+</html>"#
+);
 
 pub struct Appliance {
     pub archive: Archive,
@@ -46,6 +64,7 @@ impl IntoResponse for ApiError {
 
 pub fn router(appliance: Arc<Appliance>) -> Router {
     Router::new()
+        .route("/", get(web_ui))
         .route("/api/v1/scans", get(scans).post(scan))
         .route("/api/v1/scans/{name}", get(download).put(rename).delete(remove))
         .route("/api/v1/scans/{name}/thumbnail", get(thumbnail))
@@ -53,34 +72,12 @@ pub fn router(appliance: Arc<Appliance>) -> Router {
             "/api/v1/preview",
             get(preview_image).post(preview).delete(clear_preview),
         )
-        .fallback(get(web_ui))
         .layer(TraceLayer::new_for_http())
         .with_state(appliance)
 }
 
-async fn web_ui(uri: Uri) -> Response {
-    let raw = uri.path().trim_start_matches('/');
-    let asset = if raw.is_empty() { "index.html" } else { raw };
-    match WEB_UI_ASSETS.binary_search_by_key(&asset, |(path, _)| *path) {
-        Ok(idx) => {
-            let (_, bytes) = WEB_UI_ASSETS[idx];
-            let content_type = mime_guess::from_path(asset).first_or_octet_stream().to_string();
-            let cache_control = if asset == "index.html" {
-                "no-cache"
-            } else {
-                "public, max-age=31536000, immutable"
-            };
-            (
-                [
-                    (header::CONTENT_TYPE, content_type),
-                    (header::CACHE_CONTROL, cache_control.to_owned()),
-                ],
-                bytes,
-            )
-                .into_response()
-        }
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
-    }
+async fn web_ui() -> Html<&'static str> {
+    Html(DOCUMENT)
 }
 
 async fn scans(State(appliance): State<Arc<Appliance>>) -> Result<Json<Vec<Scan>>, ApiError> {
@@ -166,30 +163,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn embedded_web_ui_serves_index_wasm_and_404() {
-        assert!(WEB_UI_ASSETS.windows(2).all(|w| w[0].0 < w[1].0));
-
-        let index = web_ui(Uri::from_static("/")).await;
-        assert_eq!(index.status(), StatusCode::OK);
-        assert_eq!(index.headers()[header::CONTENT_TYPE], "text/html");
-        assert_eq!(index.headers()[header::CACHE_CONTROL], "no-cache");
-
-        let (wasm_path, wasm_bytes) = WEB_UI_ASSETS
-            .iter()
-            .find(|(path, _)| path.ends_with(".wasm"))
-            .expect("embedded web UI must contain a .wasm asset");
-        assert!(!wasm_bytes.is_empty());
-
-        let wasm_uri: Uri = format!("/{wasm_path}").parse().unwrap();
-        let wasm = web_ui(wasm_uri).await;
-        assert_eq!(wasm.status(), StatusCode::OK);
-        assert_eq!(wasm.headers()[header::CONTENT_TYPE], "application/wasm");
+    async fn embedded_web_ui_is_single_self_contained_document() {
+        let response = web_ui().await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            wasm.headers()[header::CACHE_CONTROL],
-            "public, max-age=31536000, immutable"
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
         );
-
-        let missing = web_ui(Uri::from_static("/does-not-exist")).await;
-        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert!(DOCUMENT.contains(r#"<canvas id="canvas"></canvas>"#));
+        assert!(DOCUMENT.contains(r#"export const WASM = ""#));
+        assert!(DOCUMENT.contains("__wbg_init("));
     }
 }

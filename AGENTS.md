@@ -6,10 +6,10 @@ the UI it serves. A Rust and egui rewrite of scanservjs-epsonv600 (Vue UI, axum 
 ## dev
 - Use `just` for all dev tasks; run `just` to list them. `just fmt`, `just clippy`, `just test`
   and `just machete` pass before a change is done.
-- The web UI (`crates/ui`, built with `trunk` for `wasm32-unknown-unknown`) is compiled and
-  embedded directly into `epson-v600-server` during `cargo build`; run `just web-setup` once to
-  install `trunk` and the `wasm32-unknown-unknown` target (set `EPSON_V600_WEB_UI_DIR` to embed a
-  prebuilt directory instead).
+- The web UI (`crates/ui`) is compiled to `wasm32-unknown-unknown` by `crates/server/build.rs`
+  using `cargo` + `wasm-bindgen-cli-support` and inlined (JS + base64 WASM) into a single
+  self-contained HTML document served at `/`; run `just web-setup` once to install the
+  `wasm32-unknown-unknown` target (no `trunk` required).
 - Never run anything on the `epson-v600` host unless asked to.
 
 ## Layout
@@ -22,7 +22,7 @@ the UI it serves. A Rust and egui rewrite of scanservjs-epsonv600 (Vue UI, axum 
     - `usbfs`, `image`: pure-Rust Linux `usbdevfs` bulk transport, embedded `esfwA1.bin` firmware, and streaming TIFF/PNG/PNM writers
     - `imaging`: pure-Rust gamma, embedded ICC color management (`moxcms`), thumbnails/previews, and TIFF/PNG/PPM/JPEG/JXL encoders
     - `api`: the routes under `/api/v1` and the embedded web UI served beside them
-- `crates/ui`: `epson-v600-ui`, the egui UI library (`run_native` for `epson-v600-rs ui`) and wasm entry point (trunk).
+- `crates/ui`: `epson-v600-ui`, the egui UI library (`run_native` for `epson-v600-rs ui`) and wasm32 entry point (inlined by `crates/server/build.rs`).
     - `appliance`: `Appliance`, the typed edge to the server's API; answers arrive as `Reply`s
     - `scan_page`, `scans_page`: the pages; `app`: the window around them
 - `crates/esint-v600`: clean-room zero-dependency Rust driver and `libesintA1` C-ABI reimplementation (`cdylib` + `rlib`) speaking the scanner's `0x1B`/`0x1E` USB Bulk protocol directly.

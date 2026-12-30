@@ -23,6 +23,10 @@ tracing-subscriber = "0.3"
 zune-core = "0.5"
 zune-jpegxl = "0.5"
 
+[build-dependencies]
+base64 = "0.23"
+wasm-bindgen-cli-support = "=0.2.131"
+
 [dev-dependencies]
 tempfile = "3"
 v600-harness = { workspace = true }

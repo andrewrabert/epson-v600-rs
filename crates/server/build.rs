@@ -1,8 +1,9 @@
 use std::env;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use base64::Engine;
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set"));
@@ -14,87 +15,104 @@ fn main() {
     let ui_dir = workspace_root.join("crates/ui");
     let domain_dir = workspace_root.join("crates/epson-v600");
 
-    println!("cargo:rerun-if-env-changed=EPSON_V600_WEB_UI_DIR");
     watch_path(&workspace_root.join("Cargo.lock"));
-    watch_path(&ui_dir.join("index.html"));
     watch_path(&ui_dir.join("Cargo.toml"));
     watch_dir_recursive(&ui_dir.join("src"));
     watch_path(&domain_dir.join("Cargo.toml"));
     watch_path(&domain_dir.join("build.rs"));
     watch_dir_recursive(&domain_dir.join("src"));
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set"));
-    let dist_dir = match env::var_os("EPSON_V600_WEB_UI_DIR") {
-        Some(custom) if !custom.is_empty() => {
-            let dir = PathBuf::from(custom);
-            watch_dir_recursive(&dir);
-            dir
-        }
-        _ => build_web_ui(&workspace_root, &ui_dir, &out_dir),
-    };
-
-    let mut files = Vec::new();
-    collect_files(&dist_dir, &dist_dir, &mut files);
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    assert!(
-        files.iter().any(|(rel, _)| rel == "index.html"),
-        "embedded web UI directory {} does not contain index.html",
-        dist_dir.display()
-    );
-
-    let generated = out_dir.join("web_ui_assets.rs");
-    let mut out = fs::File::create(&generated).expect("create web_ui_assets.rs");
-    writeln!(out, "pub const WEB_UI_ASSETS: &[(&str, &[u8])] = &[").unwrap();
-    for (rel, abs) in &files {
-        let canonical = fs::canonicalize(abs).unwrap_or_else(|_| abs.clone());
-        writeln!(out, "    ({rel:?}, include_bytes!({:?})),", canonical).unwrap();
-    }
-    writeln!(out, "];").unwrap();
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set"));
+    inline(&compile_ui(&workspace_root), &out_dir);
 }
 
-fn build_web_ui(workspace_root: &Path, ui_dir: &Path, out_dir: &Path) -> PathBuf {
-    let dist_dir = out_dir.join("web-ui-dist");
-    if dist_dir.exists() {
-        fs::remove_dir_all(&dist_dir).expect("clean stale web-ui-dist");
-    }
-    fs::create_dir_all(&dist_dir).expect("create web-ui-dist");
-
+fn compile_ui(workspace_root: &Path) -> PathBuf {
     let wasm_target_dir = workspace_root.join("target").join("web-ui-cargo");
+    let mut cmd = Command::new(env::var_os("CARGO").expect("CARGO"));
+    cmd.current_dir(workspace_root).args([
+        "build",
+        "--release",
+        "-p",
+        "epson-v600-ui",
+        "--bin",
+        "epson-v600-ui",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--config",
+        "profile.release.opt-level=\"z\"",
+        "--config",
+        "profile.release.panic=\"abort\"",
+        "--config",
+        "profile.release.strip=true",
+    ]);
+    for var in [
+        "RUSTFLAGS",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_BUILD_TARGET",
+        "CARGO_BUILD_RUSTFLAGS",
+        "CARGO_TARGET_DIR",
+        "CARGO_MAKEFLAGS",
+        "RUSTC",
+        "RUSTC_LINKER",
+        "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTDOC",
+    ] {
+        cmd.env_remove(var);
+    }
+    for (var, _) in env::vars_os() {
+        let leaks_target = var
+            .to_str()
+            .is_some_and(|var| var.starts_with("CARGO_CFG_") || matches!(var, "TARGET" | "HOST"));
+        if leaks_target {
+            cmd.env_remove(var);
+        }
+    }
+    cmd.env("CARGO_TARGET_DIR", &wasm_target_dir);
 
-    let status = Command::new("trunk")
-        .current_dir(ui_dir)
-        .arg("build")
-        .arg("--release")
-        .arg("--dist")
-        .arg(&dist_dir)
-        .env("CARGO_TARGET_DIR", &wasm_target_dir)
-        // Avoid inheriting clippy/test wrappers or host rustflags into the wasm32 build.
-        .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .env_remove("RUSTC_WRAPPER")
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env_remove("CARGO_BUILD_TARGET")
-        .env_remove("CARGO_MAKEFLAGS")
-        .status()
-        .unwrap_or_else(|err| {
-            panic!(
-                "failed to run `trunk build --release` to build the embedded web UI ({err}). \
-                 Run `just web-setup` to install `trunk` and the `wasm32-unknown-unknown` target, \
-                 or set EPSON_V600_WEB_UI_DIR to a prebuilt dist directory."
-            )
-        });
-
+    let status = cmd.status().expect("run cargo for crates/ui");
     assert!(
         status.success(),
-        "`trunk build --release` failed with status {status}"
+        "building crates/ui for wasm32-unknown-unknown failed; \
+         if the target is missing, run: rustup target add wasm32-unknown-unknown"
     );
-    dist_dir
+    wasm_target_dir.join("wasm32-unknown-unknown/release/epson-v600-ui.wasm")
+}
+
+fn inline(wasm: &Path, out_dir: &Path) {
+    let mut output = wasm_bindgen_cli_support::Bindgen::new()
+        .input_path(wasm)
+        .web(true)
+        .expect("wasm-bindgen: web target")
+        .typescript(false)
+        .out_name("epson_v600_ui")
+        .generate_output()
+        .expect("wasm-bindgen: generate");
+    let snippets: usize = output.snippets().values().map(Vec::len).sum();
+    assert!(
+        snippets == 0 && output.local_modules().is_empty(),
+        "the UI pulled in a JS snippet; the served bundle is one file"
+    );
+    let wasm = base64::engine::general_purpose::STANDARD.encode(output.wasm_mut().emit_wasm());
+    assert!(
+        output.js().contains("async function __wbg_init("),
+        "wasm-bindgen renamed its initializer; the inline module cannot boot"
+    );
+    let module = format!(
+        "{}\nexport const WASM = \"{wasm}\";\n\
+         __wbg_init({{ module_or_path: Uint8Array.from(atob(WASM), c => c.charCodeAt(0)) }});\n",
+        output.js()
+    );
+    assert!(
+        !module.contains("</script"),
+        "the module would close its own inline script tag"
+    );
+    fs::write(out_dir.join("epson_v600_ui.module.js"), module).expect("write epson_v600_ui.module.js");
 }
 
 fn watch_path(path: &Path) {
     if path.exists() {
-        println!("cargo:rerun-if-changed={}", path.display());
+        println!("cargo::rerun-if-changed={}", path.display());
     }
 }
 
@@ -102,7 +120,7 @@ fn watch_dir_recursive(dir: &Path) {
     if !dir.exists() {
         return;
     }
-    println!("cargo:rerun-if-changed={}", dir.display());
+    println!("cargo::rerun-if-changed={}", dir.display());
     let mut entries: Vec<_> = fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
         .map(|entry| entry.expect("dir entry").path())
@@ -112,24 +130,7 @@ fn watch_dir_recursive(dir: &Path) {
         if path.is_dir() {
             watch_dir_recursive(&path);
         } else {
-            println!("cargo:rerun-if-changed={}", path.display());
-        }
-    }
-}
-
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
-    let entries = fs::read_dir(dir).unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()));
-    for entry in entries {
-        let path = entry.expect("dir entry").path();
-        if path.is_dir() {
-            collect_files(root, &path, out);
-        } else if path.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .expect("path under dist root")
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push((rel, path));
+            println!("cargo::rerun-if-changed={}", path.display());
         }
     }
 }

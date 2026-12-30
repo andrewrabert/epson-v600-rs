@@ -1,4 +1,5 @@
-//! The browser entry point for `trunk` (built and embedded into `epson-v600-rs` by `crates/server/build.rs`).
+//! The browser entry point compiled to wasm32 and inlined into the single HTML document
+//! served by `epson-v600-rs server` (`crates/server/build.rs`).
 //! For the desktop window, run `epson-v600-rs ui`.
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,7 +19,7 @@ fn main() {
             .and_then(|window| window.document())
             .and_then(|document| document.get_element_by_id("canvas"))
             .and_then(|canvas| canvas.dyn_into::<web_sys::HtmlCanvasElement>().ok())
-            .expect("index.html holds a canvas with the id `canvas`");
+            .expect("the served HTML document holds a canvas with the id `canvas`");
         eframe::WebRunner::new()
             .start(
                 canvas,
