@@ -378,6 +378,7 @@ mod tests {
             }),
         );
         let area = ScanArea::clamped(Source::Flatbed, 25.0, 40.0, 50.0, 30.0);
+        let full_bed = ScanArea::whole(Source::Flatbed);
         let settings = ScanSettings {
             crops: Crops::single(Crop::new(area, Rotation::Deg0)),
             ..ScanSettings::default()
@@ -392,7 +393,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/jpeg");
         let area_header = resp.headers()[PREVIEW_AREA_HEADER].to_str().unwrap();
-        assert_eq!(serde_json::from_str::<ScanArea>(area_header).unwrap(), area);
+        assert_eq!(serde_json::from_str::<ScanArea>(area_header).unwrap(), full_bed);
         let jpeg = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
 
@@ -403,7 +404,7 @@ mod tests {
             .unwrap();
         let infos: Vec<PreviewInfo> = serde_json::from_slice(&list_bytes).unwrap();
         assert_eq!(infos.len(), 1);
-        assert_eq!(infos[0].area, area);
+        assert_eq!(infos[0].area, full_bed);
 
         let by_id = preview_by_id(State(Arc::clone(&appliance)), Named(infos[0].id)).await;
         assert_eq!(by_id.status(), StatusCode::OK);

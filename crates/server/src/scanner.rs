@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use epson_v600::scan::{ScanName, ScanNameError};
 use epson_v600::scanner::{
-    ActivePass, Crop, FinishedPass, PassKind, PassOutcome, PassStage, PreviewInfo, PreviewStrip, Resolution,
-    ScanArea, ScanSettings, ScannerStatus, Source,
+    ActivePass, Crop, Crops, FinishedPass, PassKind, PassOutcome, PassStage, PreviewInfo, PreviewStrip,
+    Resolution, ScanArea, ScanSettings, ScannerStatus, Source,
 };
 use esint_v600::driver::{ColorMode, GammaConfig, ScanConfig, ScanSetupStage, ScanSource, V600Driver};
 use esint_v600::usb::UsbTransport;
@@ -548,7 +548,7 @@ impl Scanner {
         Ok(active)
     }
 
-    /// Starts a bed preview pass in the background and returns immediately with its [`ActivePass`].
+    /// Starts a full-bed 200 DPI preview pass in the background and returns immediately with its [`ActivePass`].
     pub fn start_preview(&self, settings: ScanSettings) -> Result<ActivePass, ScannerError> {
         let (active, _done) = self.spawn_pass(settings, PassKind::Preview, None)?;
         Ok(active)
@@ -566,7 +566,7 @@ impl Scanner {
             .map_err(|_| ScannerError::Driver("scanner task stopped unexpectedly".to_string()))?
     }
 
-    /// Scans a new bed/crop preview at 200 DPI without keeping a scan in the archive.
+    /// Scans a full-bed preview at 200 DPI without keeping a scan in the archive.
     pub async fn preview(&self, settings: &ScanSettings) -> Result<(), ScannerError> {
         let (_active, done) = self.spawn_pass(settings.clone(), PassKind::Preview, None)?;
         done.await
@@ -617,6 +617,13 @@ impl Scanner {
             .try_lock_owned()
             .map_err(|_| ScannerError::Busy)?;
 
+        let settings = match kind {
+            PassKind::Preview => ScanSettings {
+                crops: Crops::whole(settings.source()),
+                ..settings
+            },
+            PassKind::Scan => settings,
+        };
         let target_dpi = match kind {
             PassKind::Scan => resolution_dpi(settings.resolution),
             PassKind::Preview => resolution_dpi(PREVIEW_RESOLUTION),
@@ -1392,7 +1399,7 @@ mod tests {
 
         assert!(archive.scans().await.unwrap().is_empty());
         let preview = scanner.preview_image().await.unwrap();
-        assert_eq!(preview.area, area);
+        assert_eq!(preview.area, ScanArea::whole(Source::TransparencyUnit));
         assert_eq!(&preview.jpeg[0..2], &[0xFF, 0xD8]);
         assert!(preview.jpeg.windows(12).any(|w| w == b"ICC_PROFILE\0"));
     }
@@ -1706,10 +1713,13 @@ mod tests {
         let archive = test_archive(&dir);
         let scanner = mock_scanner(false, true);
 
-        // 1. First take a larger base preview (simulating full bed).
-        let base_area = ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 40.0, 30.0);
+        // 1. First take a full-bed preview (even if cropped settings are passed, preview captures full bed).
+        let base_area = ScanArea::whole(Source::Flatbed);
         let base_settings = ScanSettings {
-            crops: Crops::single(Crop::new(base_area, Rotation::Deg0)),
+            crops: Crops::single(Crop::new(
+                ScanArea::clamped(Source::Flatbed, 5.0, 5.0, 20.0, 20.0),
+                Rotation::Deg0,
+            )),
             resolution: Resolution::Dpi200,
             format: Format::Ppm,
             ..ScanSettings::default()
@@ -1717,6 +1727,7 @@ mod tests {
         scanner.preview(&base_settings).await.unwrap();
         let infos_after_base = scanner.preview_infos().await;
         assert_eq!(infos_after_base.len(), 1);
+        assert_eq!(infos_after_base[0].area, base_area);
         let base_id = infos_after_base[0].id;
 
         // 2. Scan two separate crops with different orientations in ONE hardware pass.

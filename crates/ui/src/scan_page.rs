@@ -878,7 +878,6 @@ impl ScanPage {
         }
 
         ui.add_space(8.0);
-        let cropped = !self.settings.crops.is_whole_single();
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(!busy, egui::Button::new("Clear"))
@@ -890,16 +889,14 @@ impl ScanPage {
             }
             if ui
                 .add_enabled(!busy, egui::Button::new("Preview"))
-                .on_hover_text(if self.settings.crops.len() > 1 {
-                    "Preview all selected crops"
-                } else if cropped {
-                    "Preview the selected crop"
-                } else {
-                    "Preview the full bed"
-                })
+                .on_hover_text("Preview the full bed at 200 DPI")
                 .clicked()
             {
-                appliance.preview(&self.settings);
+                let full_bed_settings = ScanSettings {
+                    crops: Crops::whole(self.settings.source()),
+                    ..self.settings.clone()
+                };
+                appliance.preview(&full_bed_settings);
             }
             let scan_label = if self.settings.crops.len() > 1 {
                 format!("Scan ({})", self.settings.crops.len())
@@ -910,18 +907,6 @@ impl ScanPage {
                 appliance.scan(&self.settings);
             }
         });
-        if cropped
-            && ui
-                .add_enabled(!busy, egui::Button::new("Preview full bed"))
-                .on_hover_text("Re-preview the entire bed without losing your crops")
-                .clicked()
-        {
-            let full_bed_settings = ScanSettings {
-                crops: Crops::whole(self.settings.source()),
-                ..self.settings.clone()
-            };
-            appliance.preview(&full_bed_settings);
-        }
     }
 
     fn toolbar_ui(&mut self, ui: &mut egui::Ui, active_pass: Option<&ActivePass>) -> Option<ZoomAction> {
