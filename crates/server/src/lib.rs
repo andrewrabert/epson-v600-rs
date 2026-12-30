@@ -14,13 +14,10 @@ use crate::scanner::{Scanner, ScannerConfig};
 
 pub mod api;
 pub mod archive;
-pub mod image;
-pub mod imaging;
 pub mod scanner;
 pub mod usbfs;
 
-/// Embedded `esfwA1.bin` S1C33 firmware (65,793 bytes).
-pub const EMBEDDED_FIRMWARE: &[u8] = include_bytes!("../../../blobs/esfwA1.bin");
+pub use epson_v600_imaging::{EMBEDDED_FIRMWARE, image, imaging};
 
 #[derive(Debug, Clone)]
 pub struct ServerOptions {

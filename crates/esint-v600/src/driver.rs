@@ -4,8 +4,7 @@
 //! and the legacy ESC/I byte-framing layer while reusing the bit-exact timing,
 //! calibration, shading, and image reconstruction pipeline.
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::calibrate::{
     apply_tpu_pos_gamma_scaling, calibrate_fbf, calibrate_tpu_ir, calibrate_tpu_visible, run_shading,
@@ -809,7 +808,8 @@ impl V600Driver {
         timeout: Duration,
         is_cancelled: impl Fn() -> bool,
     ) -> Result<(), String> {
-        let start = Instant::now();
+        let start_ms = self.usb.now_ms();
+        let timeout_ms = timeout.as_millis() as u64;
         loop {
             if is_cancelled() {
                 return Err("scan cancelled".to_string());
@@ -824,14 +824,14 @@ impl V600Driver {
             if (st[0] & 0x01) == 0 && (st[0] & 0x42) == 0 {
                 return Ok(());
             }
-            if start.elapsed() >= timeout {
+            if self.usb.now_ms().saturating_sub(start_ms) >= timeout_ms {
                 return Err(format!(
                     "lamp warm-up timed out after {}s (status={:02X?})",
                     timeout.as_secs(),
                     st
                 ));
             }
-            thread::sleep(Duration::from_millis(500));
+            self.usb.sleep_ms(500);
         }
     }
 

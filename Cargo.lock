@@ -1157,6 +1157,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "epson-v600-imaging"
+version = "0.1.0-dev"
+dependencies = [
+ "chrono",
+ "epson-v600",
+ "esint-v600",
+ "jpeg-encoder",
+ "moxcms",
+ "png",
+ "tempfile",
+ "zune-core",
+ "zune-jpegxl",
+]
+
+[[package]]
 name = "epson-v600-server"
 version = "0.1.0-dev"
 dependencies = [
@@ -1164,11 +1179,9 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "epson-v600",
+ "epson-v600-imaging",
  "esint-v600",
- "jpeg-encoder",
  "mime_guess",
- "moxcms",
- "png",
  "serde",
  "serde_json",
  "tempfile",
@@ -1180,8 +1193,6 @@ dependencies = [
  "tracing-subscriber",
  "v600-harness",
  "wasm-bindgen-cli-support",
- "zune-core",
- "zune-jpegxl",
 ]
 
 [[package]]
@@ -1193,9 +1204,12 @@ dependencies = [
  "egui_extras",
  "ehttp",
  "epson-v600",
+ "epson-v600-imaging",
+ "esint-v600",
  "ewebsock",
  "humansize",
  "image",
+ "js-sys",
  "log",
  "serde",
  "serde_json",

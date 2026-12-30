@@ -14,6 +14,9 @@ fn main() {
         .to_path_buf();
     let ui_dir = workspace_root.join("crates/ui");
     let domain_dir = workspace_root.join("crates/epson-v600");
+    let driver_dir = workspace_root.join("crates/esint-v600");
+    let imaging_dir = workspace_root.join("crates/imaging");
+    let blobs_dir = workspace_root.join("blobs");
 
     watch_path(&workspace_root.join("Cargo.lock"));
     watch_path(&ui_dir.join("Cargo.toml"));
@@ -21,6 +24,12 @@ fn main() {
     watch_path(&domain_dir.join("Cargo.toml"));
     watch_path(&domain_dir.join("build.rs"));
     watch_dir_recursive(&domain_dir.join("src"));
+    watch_path(&driver_dir.join("Cargo.toml"));
+    watch_dir_recursive(&driver_dir.join("src"));
+    watch_path(&imaging_dir.join("Cargo.toml"));
+    watch_dir_recursive(&imaging_dir.join("src"));
+    watch_path(&blobs_dir.join("esfwA1.bin"));
+    watch_dir_recursive(&blobs_dir.join("icc"));
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set"));
     inline(&compile_ui(&workspace_root), &out_dir);
@@ -99,8 +108,19 @@ fn inline(wasm: &Path, out_dir: &Path) {
         "wasm-bindgen renamed its initializer; the inline module cannot boot"
     );
     let module = format!(
-        "{}\nexport const WASM = \"{wasm}\";\n\
-         __wbg_init({{ module_or_path: Uint8Array.from(atob(WASM), c => c.charCodeAt(0)) }});\n",
+        "{}\n// __V600_BOOT__\nexport const WASM = \"{wasm}\";\n\
+         const __v600Bytes = Uint8Array.from(atob(WASM), c => c.charCodeAt(0));\n\
+         globalThis.__V600_WEBUSB_BOOT = {{\n\
+           wasmBytes: __v600Bytes,\n\
+           getGlueJs: () => {{\n\
+             const el = document.getElementById(\"v600-module\");\n\
+             if (!el) return null;\n\
+             const src = el.textContent || \"\";\n\
+             const idx = src.indexOf(\"// __V600_BOOT__\");\n\
+             return idx >= 0 ? src.slice(0, idx) : null;\n\
+           }},\n\
+         }};\n\
+         __wbg_init({{ module_or_path: __v600Bytes }});\n",
         output.js()
     );
     assert!(

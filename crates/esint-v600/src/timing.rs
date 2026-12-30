@@ -1201,7 +1201,7 @@ pub fn slew_move(usb: &mut V600Usb, steps: u32, reverse: bool, is_tpu: bool) -> 
     } else {
         travel_ms + 0x191 // +401 ms
     };
-    crate::usb::hw_sleep_ms(sleep_ms as u64);
+    usb.sleep_ms(sleep_ms as u64);
     usb.wait_ready()?;
     Ok(())
 }

@@ -4,7 +4,11 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[inline]
@@ -18,10 +22,23 @@ pub fn hw_sleep_ms(ms: u64) {
     if ms == 0 {
         return;
     }
-    if env::var_os("ESINT_NO_SLEEP").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        return;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if env::var_os("ESINT_NO_SLEEP").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(ms));
     }
-    thread::sleep(Duration::from_millis(ms));
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = ms;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn native_now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 pub const BULK_READ_CHUNK: usize = 0xC800; // 51,200 bytes
@@ -31,6 +48,38 @@ pub const SRAM_WRITE_CHUNK: usize = 0xFFF0; // 65,520 bytes
 pub trait UsbTransport {
     fn write_bulk(&mut self, data: &[u8]) -> Result<usize, String>;
     fn read_bulk(&mut self, buf: &mut [u8]) -> Result<usize, String>;
+
+    /// Sleep for `ms` milliseconds during hardware settling or warmup polling.
+    fn sleep_ms(&mut self, ms: u64) {
+        hw_sleep_ms(ms);
+    }
+
+    /// Monotonic clock in milliseconds (used for warmup timeouts and debug traces).
+    fn now_ms(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            native_now_ms()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+
+    /// Current Unix timestamp in seconds (used for `1E E1` scanner RTC programming).
+    fn unix_timestamp_secs(&self) -> i64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
 }
 
 /// Typed `0x1B` / `0x1E` wire protocol client over a [`UsbTransport`].
@@ -47,12 +96,13 @@ pub struct V600Usb {
     /// Last active AFE state (mirrors `stADC`).
     pub afe_offsets: [u16; 3],
     pub afe_gains: [u8; 3],
-    debug_t0: Instant,
+    debug_t0_ms: u64,
     last_cmd: (u8, u8),
 }
 
 impl V600Usb {
     pub fn new(transport: Box<dyn UsbTransport>) -> Self {
+        let debug_t0_ms = transport.now_ms();
         Self {
             transport,
             cached_ccd_mode: None,
@@ -61,9 +111,26 @@ impl V600Usb {
             cached_tg_table: None,
             afe_offsets: [0x0080; 3],
             afe_gains: [0; 3],
-            debug_t0: Instant::now(),
+            debug_t0_ms,
             last_cmd: (0, 0),
         }
+    }
+
+    /// Sleep via the underlying transport (honoring `ESINT_NO_SLEEP` on native and
+    /// interruptible sleeping on wasm32/WebUSB).
+    pub fn sleep_ms(&mut self, ms: u64) {
+        if ms > 0 {
+            self.transport.sleep_ms(ms);
+        }
+    }
+
+    /// Monotonic clock in milliseconds from the underlying transport.
+    pub fn now_ms(&self) -> u64 {
+        self.transport.now_ms()
+    }
+
+    fn debug_elapsed_ms(&self) -> u64 {
+        self.transport.now_ms().saturating_sub(self.debug_t0_ms)
     }
 
     pub fn invalidate_caches(&mut self) {
@@ -96,7 +163,7 @@ impl V600Usb {
                     self.last_cmd.1,
                     off,
                     buf.len(),
-                    self.debug_t0.elapsed().as_millis()
+                    self.debug_elapsed_ms()
                 )
             })?;
             if n == 0 {
@@ -136,7 +203,7 @@ impl V600Usb {
         if debug_enabled() && opcode != 0x03 {
             eprintln!(
                 "[esint-v600 {:>6}ms] USB -> 1B {:02X}",
-                self.debug_t0.elapsed().as_millis(),
+                self.debug_elapsed_ms(),
                 opcode
             );
         }
@@ -156,7 +223,7 @@ impl V600Usb {
         if debug_enabled() {
             eprintln!(
                 "[esint-v600 {:>6}ms] USB -> 1E {:02X}",
-                self.debug_t0.elapsed().as_millis(),
+                self.debug_elapsed_ms(),
                 opcode
             );
         }
@@ -374,7 +441,7 @@ impl V600Usb {
         if debug_enabled() {
             eprintln!(
                 "[esint-v600 {:>6}ms]   1E 01 motor_ctrl steps={} lead={} accel={} decel={} flags=0x{:02X}",
-                self.debug_t0.elapsed().as_millis(),
+                self.debug_elapsed_ms(),
                 total_steps,
                 lead_in_steps,
                 accel_idx_max,
@@ -418,7 +485,7 @@ impl V600Usb {
     /// `1E 18`: Cancel active scan (`SYMBOL_562`: sleeps 1000 ms before reading reply).
     pub fn cmd_cancel_scan(&mut self) -> Result<u8, String> {
         self.send_1e(0x18, false)?;
-        hw_sleep_ms(1000);
+        self.sleep_ms(1000);
         self.read_u8()
     }
 
@@ -510,7 +577,7 @@ impl V600Usb {
             let blk = u32::from_le_bytes([pkt[18], pkt[19], pkt[20], pkt[21]]);
             eprintln!(
                 "[esint-v600 {:>6}ms]   1E 41 x=[{}..{}] lines={} blk={} fmt=0x{:02X} ratio={}/{} sh=0x{:02X} flg=0x{:02X}",
-                self.debug_t0.elapsed().as_millis(),
+                self.debug_elapsed_ms(),
                 x0,
                 x1,
                 lines,
@@ -642,7 +709,7 @@ impl V600Usb {
         let next = u8::from(cur == 0);
         self.write_all(&[next])?;
         if next == 1 {
-            hw_sleep_ms(2000);
+            self.sleep_ms(2000);
         }
         let _ = self.read_u8()?;
         Ok(())
@@ -764,7 +831,7 @@ impl V600Usb {
         if debug_enabled() {
             eprintln!(
                 "[esint-v600 {:>6}ms]   1E 84 type=0x{:02X} addr=0x{:08X} len={}",
-                self.debug_t0.elapsed().as_millis(),
+                self.debug_elapsed_ms(),
                 mem_type,
                 addr,
                 data.len()
@@ -946,10 +1013,7 @@ impl V600Usb {
     /// `1E E1`: Set scanner RTC hour counter (epoch 2002-01-01, 4-year wrap).
     pub fn cmd_set_rtc(&mut self) -> Result<(), String> {
         self.wait_ready()?;
-        let mut ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let mut ts = self.transport.unix_timestamp_secs();
         if ts >= 0x03C2_6700 {
             ts -= 0x03C2_6700;
         }

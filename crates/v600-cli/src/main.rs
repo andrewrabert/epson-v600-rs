@@ -107,6 +107,17 @@ enum Command {
         appliance: String,
     },
 
+    /// Export the self-contained web UI HTML (or a full static GitHub Pages WebUSB bundle)
+    WebHtml {
+        /// Output HTML file path (writes to stdout when omitted)
+        #[arg(short, long, conflicts_with = "pages_dir")]
+        output: Option<PathBuf>,
+
+        /// Export a full static WebUSB site directory (index.html, coi-sw.js, .nojekyll) for GitHub Pages
+        #[arg(long)]
+        pages_dir: Option<PathBuf>,
+    },
+
     /// List connected Epson V600 (04b8:013a) USB devices
     List {
         /// Output machine-readable JSON
@@ -2208,6 +2219,27 @@ fn run() -> Result<ExitCode, String> {
             epson_v600_ui::run_native(appliance.clone()).map_err(|e| e.to_string())?;
             return Ok(ExitCode::SUCCESS);
         }
+        Command::WebHtml { output, pages_dir } => {
+            if let Some(dir) = pages_dir {
+                epson_v600_server::api::write_github_pages_bundle(dir).map_err(|e| {
+                    format!("failed to write GitHub Pages bundle to '{}': {e}", dir.display())
+                })?;
+                println!(
+                    "Wrote standalone WebUSB bundle (index.html, coi-sw.js, .nojekyll) to {}",
+                    dir.display()
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            let html = epson_v600_server::api::WEB_UI_HTML;
+            if let Some(path) = output {
+                fs::write(path, html).map_err(|e| format!("failed to write '{}': {e}", path.display()))?;
+            } else {
+                io::stdout()
+                    .write_all(html.as_bytes())
+                    .map_err(|e| format!("failed to write web UI HTML to stdout: {e}"))?;
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
         _ => {}
     }
 
@@ -2220,7 +2252,7 @@ fn run() -> Result<ExitCode, String> {
     }
 
     match &cli.command {
-        Command::Server { .. } | Command::Ui { .. } => unreachable!(),
+        Command::Server { .. } | Command::Ui { .. } | Command::WebHtml { .. } => unreachable!(),
         Command::List { json } => {
             cmd_list(*json)?;
             Ok(ExitCode::SUCCESS)

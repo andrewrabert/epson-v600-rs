@@ -72,7 +72,7 @@ impl ScansPage {
                             }
                         });
                         row.col(|ui| {
-                            let thumbnail = egui::Image::new(appliance.thumbnail_url(&scan.name));
+                            let thumbnail = egui::Image::new(appliance.thumbnail_image(&scan.name));
                             ui.add(thumbnail.max_size(vec2(64.0, 64.0)));
                         });
                         row.col(|ui| {
@@ -87,8 +87,7 @@ impl ScansPage {
                         });
                         row.col(|ui| {
                             if ui.button("Download").clicked() {
-                                ui.ctx()
-                                    .open_url(egui::OpenUrl::same_tab(appliance.scan_url(&scan.name)));
+                                appliance.download_scan(ui.ctx(), &scan.name);
                             }
                             if ui.button("Rename").clicked() {
                                 self.renaming = Some(Renaming {

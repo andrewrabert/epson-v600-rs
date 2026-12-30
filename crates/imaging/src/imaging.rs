@@ -146,14 +146,14 @@ impl Drop for TempRawPath {
 ///
 /// For `0°`, rows stream straight through with zero buffering. For non-zero rotations,
 /// rows are buffered in RAM up to 128 MiB and spilled to a temporary staging file above that.
-pub struct RotatingScanEncoder {
-    inner: RotatingScanEncoderInner,
+pub struct RotatingScanEncoder<W: Write + 'static = File> {
+    inner: RotatingScanEncoderInner<W>,
 }
 
-enum RotatingScanEncoderInner {
-    Direct(ScanFileEncoder),
+enum RotatingScanEncoderInner<W: Write + 'static> {
+    Direct(ScanFileEncoder<W>),
     Memory {
-        encoder: ScanFileEncoder,
+        encoder: ScanFileEncoder<W>,
         src_w: u32,
         src_h: u32,
         bpp: usize,
@@ -161,7 +161,7 @@ enum RotatingScanEncoderInner {
         buf: Vec<u8>,
     },
     Disk {
-        encoder: ScanFileEncoder,
+        encoder: ScanFileEncoder<W>,
         src_w: u32,
         src_h: u32,
         bpp: usize,
@@ -171,9 +171,9 @@ enum RotatingScanEncoderInner {
     },
 }
 
-impl RotatingScanEncoder {
+impl<W: Write + 'static> RotatingScanEncoder<W> {
     pub fn new(
-        encoder: ScanFileEncoder,
+        encoder: ScanFileEncoder<W>,
         src_w: u32,
         src_h: u32,
         bpp: usize,
@@ -192,7 +192,7 @@ impl RotatingScanEncoder {
     }
 
     pub fn with_memory_limit(
-        encoder: ScanFileEncoder,
+        encoder: ScanFileEncoder<W>,
         src_w: u32,
         src_h: u32,
         bpp: usize,
@@ -862,10 +862,10 @@ pub fn encode_jpeg_to_writer<W: Write>(
 }
 
 /// Unified scan output file encoder supporting all 5 formats in pure Rust.
-pub enum ScanFileEncoder {
-    Streaming(StreamingImageWriter<File>),
+pub enum ScanFileEncoder<W: Write + 'static = File> {
+    Streaming(StreamingImageWriter<W>),
     Jpeg {
-        file: File,
+        writer: W,
         width: u32,
         height: u32,
         channels: u8,
@@ -875,7 +875,7 @@ pub enum ScanFileEncoder {
         pixels8: Vec<u8>,
     },
     JpegXl {
-        file: File,
+        writer: W,
         width: u32,
         height: u32,
         channels: u8,
@@ -885,9 +885,9 @@ pub enum ScanFileEncoder {
     },
 }
 
-impl ScanFileEncoder {
+impl<W: Write + 'static> ScanFileEncoder<W> {
     pub fn new(
-        file: File,
+        writer: W,
         settings: &ScanSettings,
         width: u32,
         height: u32,
@@ -923,19 +923,19 @@ impl ScanFileEncoder {
         match settings.format {
             Format::Tiff => Ok(Self::Streaming(StreamingImageWriter::new_with_metadata(
                 ImageFormat::Tiff,
-                file,
+                writer,
                 spec,
                 meta,
             )?)),
             Format::Png => Ok(Self::Streaming(StreamingImageWriter::new_with_metadata(
                 ImageFormat::Png,
-                file,
+                writer,
                 spec,
                 meta,
             )?)),
             Format::Ppm => Ok(Self::Streaming(StreamingImageWriter::new(
                 ImageFormat::Pnm,
-                file,
+                writer,
                 spec,
             )?)),
             Format::Jpeg => {
@@ -947,7 +947,7 @@ impl ScanFileEncoder {
                     .saturating_mul(height as usize)
                     .saturating_mul(channels as usize);
                 Ok(Self::Jpeg {
-                    file,
+                    writer,
                     width,
                     height,
                     channels,
@@ -967,7 +967,7 @@ impl ScanFileEncoder {
                     .saturating_mul(channels as usize)
                     .saturating_mul(bytes_per_sample);
                 Ok(Self::JpegXl {
-                    file,
+                    writer,
                     width,
                     height,
                     channels,
@@ -1019,7 +1019,7 @@ impl ScanFileEncoder {
         match self {
             Self::Streaming(w) => w.finish(),
             Self::Jpeg {
-                file,
+                writer,
                 width,
                 height,
                 channels,
@@ -1028,7 +1028,7 @@ impl ScanFileEncoder {
                 pixels8,
                 ..
             } => encode_jpeg_to_writer(
-                file,
+                writer,
                 &pixels8,
                 JpegOptions {
                     width,
@@ -1040,7 +1040,7 @@ impl ScanFileEncoder {
                 },
             ),
             Self::JpegXl {
-                mut file,
+                mut writer,
                 width,
                 height,
                 channels,
@@ -1093,8 +1093,9 @@ impl ScanFileEncoder {
                 let mut encoded = Vec::new();
                 enc.encode(&mut encoded)
                     .map_err(|e| format!("failed to encode JPEG XL: {e:?}"))?;
-                file.write_all(&encoded)
-                    .and_then(|()| file.flush())
+                writer
+                    .write_all(&encoded)
+                    .and_then(|()| writer.flush())
                     .map_err(|e| format!("failed to write JPEG XL file: {e}"))
             }
         }

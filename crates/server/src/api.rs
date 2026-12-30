@@ -28,7 +28,7 @@ const DOCUMENT: &str = concat!(
 </head>
 <body>
 <canvas id="canvas"></canvas>
-<script type="module">
+<script type="module" id="v600-module">
 "#,
     include_str!(concat!(env!("OUT_DIR"), "/epson_v600_ui.module.js")),
     r#"
@@ -36,6 +36,82 @@ const DOCUMENT: &str = concat!(
 </body>
 </html>"#
 );
+
+/// The self-contained single-file HTML document for the embedded web UI (including WebUSB support).
+pub const WEB_UI_HTML: &str = DOCUMENT;
+
+/// Service worker that injects `COOP: same-origin` and `COEP: require-corp` headers on static
+/// hosts such as GitHub Pages so `SharedArrayBuffer` (required by the WebUSB worker) works.
+pub const COI_SERVICE_WORKER_JS: &str = r#"self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
+
+self.addEventListener("fetch", (event) => {
+  const req = event.request;
+  if (req.cache === "only-if-cached" && req.mode !== "same-origin") {
+    return;
+  }
+  event.respondWith(
+    fetch(req).then((res) => {
+      if (res.status === 0) return res;
+      const headers = new Headers(res.headers);
+      headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+      headers.set("Cross-Origin-Opener-Policy", "same-origin");
+      return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
+      });
+    })
+  );
+});
+"#;
+
+const PAGES_COI_BOOTSTRAP: &str = r#"<script>
+globalThis.__V600_STANDALONE_USB = true;
+(() => {
+  if (window.crossOriginIsolated) {
+    try { sessionStorage.removeItem("v600-coi-reloaded"); } catch {}
+    return;
+  }
+  if (!window.isSecureContext || !("serviceWorker" in navigator)) return;
+  try {
+    if (sessionStorage.getItem("v600-coi-reloaded")) return;
+  } catch {}
+  const reloadOnce = () => {
+    try { sessionStorage.setItem("v600-coi-reloaded", "1"); } catch {}
+    window.location.reload();
+  };
+  navigator.serviceWorker.register("./coi-sw.js").then((reg) => {
+    if (reg.active && !navigator.serviceWorker.controller) {
+      reloadOnce();
+      return;
+    }
+    const sw = reg.installing || reg.waiting;
+    if (sw) {
+      sw.addEventListener("statechange", () => {
+        if (sw.state === "activated") reloadOnce();
+      });
+    }
+  }).catch((err) => console.error("COI service worker registration failed:", err));
+})();
+</script>
+"#;
+
+/// Returns the standalone WebUSB HTML document configured for static hosting (such as GitHub Pages)
+/// with the `./coi-sw.js` Cross-Origin Isolation bootstrap.
+pub fn standalone_pages_html() -> String {
+    const MARKER: &str = r#"<script type="module" id="v600-module">"#;
+    DOCUMENT.replacen(MARKER, &format!("{PAGES_COI_BOOTSTRAP}{MARKER}"), 1)
+}
+
+/// Writes a complete static GitHub Pages bundle (`index.html`, `coi-sw.js`, `.nojekyll`) into `dir`.
+pub fn write_github_pages_bundle(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("index.html"), standalone_pages_html())?;
+    std::fs::write(dir.join("coi-sw.js"), COI_SERVICE_WORKER_JS)?;
+    std::fs::write(dir.join(".nojekyll"), "")?;
+    Ok(())
+}
 
 pub struct Appliance {
     pub archive: Archive,
@@ -82,8 +158,20 @@ pub fn router(appliance: Arc<Appliance>) -> Router {
         .with_state(appliance)
 }
 
-async fn web_ui() -> Html<&'static str> {
-    Html(DOCUMENT)
+async fn web_ui() -> impl IntoResponse {
+    (
+        [
+            (
+                header::HeaderName::from_static("cross-origin-opener-policy"),
+                "same-origin",
+            ),
+            (
+                header::HeaderName::from_static("cross-origin-embedder-policy"),
+                "require-corp",
+            ),
+        ],
+        Html(DOCUMENT),
+    )
 }
 
 async fn scans(State(appliance): State<Arc<Appliance>>) -> Result<Json<Vec<Scan>>, ApiError> {
@@ -317,9 +405,26 @@ mod tests {
             response.headers()[header::CONTENT_TYPE],
             "text/html; charset=utf-8"
         );
+        assert_eq!(response.headers()["cross-origin-opener-policy"], "same-origin");
+        assert_eq!(response.headers()["cross-origin-embedder-policy"], "require-corp");
         assert!(DOCUMENT.contains(r#"<canvas id="canvas"></canvas>"#));
+        assert!(DOCUMENT.contains(r#"<script type="module" id="v600-module">"#));
+        assert!(DOCUMENT.contains("// __V600_BOOT__"));
+        assert!(DOCUMENT.contains("globalThis.__V600_WEBUSB_BOOT"));
+        assert!(DOCUMENT.contains("export function v600_webusb_worker_exec("));
         assert!(DOCUMENT.contains(r#"export const WASM = ""#));
         assert!(DOCUMENT.contains("__wbg_init("));
+
+        let dir = tempfile::tempdir().unwrap();
+        write_github_pages_bundle(dir.path()).unwrap();
+        let index = std::fs::read_to_string(dir.path().join("index.html")).unwrap();
+        assert!(index.contains("globalThis.__V600_STANDALONE_USB = true;"));
+        assert!(index.contains(r#"register("./coi-sw.js")"#));
+        assert!(index.contains(r#"<script type="module" id="v600-module">"#));
+        let sw = std::fs::read_to_string(dir.path().join("coi-sw.js")).unwrap();
+        assert!(sw.contains("Cross-Origin-Opener-Policy"));
+        assert!(sw.contains("Cross-Origin-Embedder-Policy"));
+        assert!(dir.path().join(".nojekyll").exists());
     }
 
     #[tokio::test]

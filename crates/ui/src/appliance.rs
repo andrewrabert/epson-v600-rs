@@ -1,6 +1,7 @@
-//! The typed edge to the appliance's HTTP + WebSocket API. Nothing asked of the appliance is
-//! waited for: each answer arrives later as a [`Reply`], and live pass progress and incremental
-//! preview strips stream over a persistent WebSocket.
+//! The typed edge to the appliance's HTTP + WebSocket API (and, in browser builds, an optional
+//! local WebUSB backend talking directly to a plugged-in Epson Perfection V600). Nothing asked of
+//! the appliance is waited for: each answer arrives later as a [`Reply`], and live pass progress
+//! and incremental preview strips stream asynchronously.
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -10,6 +11,9 @@ use epson_v600::scanner::{
     ActivePass, PreviewInfo, PreviewStrip, ResetRequest, ScanArea, ScanSettings, ScannerStatus, Source,
 };
 use ewebsock::{WsEvent, WsMessage, WsReceiver, WsSender};
+
+#[cfg(target_arch = "wasm32")]
+use crate::webusb::{WebUsbBackend, WebUsbSupport, is_standalone_usb_url, webusb_support};
 
 const WS_RECONNECT_DELAY_SECS: f64 = 2.0;
 const PREVIEW_AREA_HEADER: &str = "x-preview-area";
@@ -21,9 +25,9 @@ pub struct Preview {
     pub jpeg: Vec<u8>,
 }
 
-struct PendingReply {
-    foreground: bool,
-    reply: Reply,
+pub(crate) struct PendingReply {
+    pub(crate) foreground: bool,
+    pub(crate) reply: Reply,
 }
 
 struct WsConnection {
@@ -39,9 +43,15 @@ pub struct Appliance {
     awaited: usize,
     ws: Option<WsConnection>,
     ws_reconnect_at: Option<f64>,
+    #[cfg(target_arch = "wasm32")]
+    webusb: WebUsbBackend,
+    #[cfg(target_arch = "wasm32")]
+    use_webusb: bool,
+    #[cfg(target_arch = "wasm32")]
+    standalone_usb: bool,
 }
 
-/// The appliance's answer to one thing asked of it, or a live WebSocket event.
+/// The appliance's answer to one thing asked of it, or a live push event.
 pub enum Reply {
     Scans(Vec<Scan>),
     PassStarted(ActivePass),
@@ -59,6 +69,12 @@ pub enum Reply {
     },
     Renamed(Scan),
     Removed(ScanName),
+    #[cfg(target_arch = "wasm32")]
+    WebUsbConnected {
+        device_name: String,
+    },
+    #[cfg(target_arch = "wasm32")]
+    WebUsbDisconnected,
     Failed(ApplianceError),
 }
 
@@ -77,6 +93,11 @@ impl Appliance {
     /// The appliance served at `origin`, such as `http://epson-v600`.
     pub fn at(origin: String, ctx: egui::Context) -> Self {
         let (answered, replies) = channel();
+        #[cfg(target_arch = "wasm32")]
+        let standalone_usb = is_standalone_usb_url();
+        #[cfg(target_arch = "wasm32")]
+        let webusb = WebUsbBackend::new(ctx.clone(), answered.clone());
+
         let mut appliance = Self {
             origin: origin.trim_end_matches('/').to_owned(),
             ctx,
@@ -85,9 +106,57 @@ impl Appliance {
             awaited: 0,
             ws: None,
             ws_reconnect_at: None,
+            #[cfg(target_arch = "wasm32")]
+            webusb,
+            #[cfg(target_arch = "wasm32")]
+            use_webusb: standalone_usb,
+            #[cfg(target_arch = "wasm32")]
+            standalone_usb,
         };
+
+        #[cfg(target_arch = "wasm32")]
+        if appliance.standalone_usb {
+            appliance.webusb.try_auto_reconnect();
+            return appliance;
+        }
+
         appliance.connect_ws(0.0);
         appliance
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn is_standalone_usb(&self) -> bool {
+        self.standalone_usb
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn webusb_device_label(&self) -> Option<String> {
+        self.webusb.device_label()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn webusb_is_connected(&self) -> bool {
+        self.webusb.is_connected()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn webusb_is_connecting(&self) -> bool {
+        self.webusb.is_connecting()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn webusb_support(&self) -> WebUsbSupport {
+        webusb_support()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn connect_webusb(&mut self) {
+        self.webusb.connect();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn disconnect_webusb(&mut self) {
+        self.webusb.disconnect();
     }
 
     fn ws_url(&self) -> String {
@@ -121,6 +190,12 @@ impl Appliance {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn push_local(&self, foreground: bool, reply: Reply) {
+        let _ = self.answered.send(PendingReply { foreground, reply });
+        self.ctx.request_repaint();
+    }
+
     /// How many foreground replies are still to come.
     pub fn awaited(&self) -> usize {
         self.awaited
@@ -129,11 +204,37 @@ impl Appliance {
     /// The replies and WebSocket push events that have arrived since the last call.
     pub fn replies(&mut self, now: f64) -> Vec<Reply> {
         let mut out = Vec::new();
-        for pending in self.replies.try_iter() {
+        #[cfg(target_arch = "wasm32")]
+        let mut reconnect_ws = false;
+        while let Ok(pending) = self.replies.try_recv() {
             if pending.foreground {
-                self.awaited -= 1;
+                self.awaited = self.awaited.saturating_sub(1);
+            }
+            #[cfg(target_arch = "wasm32")]
+            match &pending.reply {
+                Reply::WebUsbConnected { .. } => {
+                    self.use_webusb = true;
+                    self.ws = None;
+                    self.ws_reconnect_at = None;
+                    reconnect_ws = false;
+                }
+                Reply::WebUsbDisconnected if !self.standalone_usb => {
+                    self.use_webusb = false;
+                    reconnect_ws = true;
+                }
+                _ => {}
             }
             out.push(pending.reply);
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if reconnect_ws {
+            self.connect_ws(now);
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            return out;
         }
 
         let mut disconnected = false;
@@ -189,22 +290,82 @@ impl Appliance {
         format!("{}/thumbnail", self.scan_url(name))
     }
 
+    /// Image source for a scan's thumbnail (HTTP URL in appliance mode, in-memory bytes in WebUSB mode).
+    pub fn thumbnail_image(&self, name: &ScanName) -> egui::ImageSource<'static> {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb
+            && let Some(bytes) = self.webusb.thumbnail_bytes(name)
+        {
+            return egui::ImageSource::Bytes {
+                uri: format!("bytes://webusb-thumb/{name}.jpg").into(),
+                bytes: egui::load::Bytes::Shared(bytes),
+            };
+        }
+        egui::ImageSource::Uri(self.thumbnail_url(name).into())
+    }
+
+    /// Initiates a download of `name` (opens the appliance URL, or triggers a browser Blob download in WebUSB mode).
+    pub fn download_scan(&self, ctx: &egui::Context, name: &ScanName) {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            if let Err(err) = self.webusb.download_scan(name) {
+                self.push_local(false, Reply::Failed(ApplianceError::Refused(err)));
+            }
+            return;
+        }
+        ctx.open_url(egui::OpenUrl::same_tab(self.scan_url(name)));
+    }
+
     pub fn list_scans(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            let scans = self.webusb.list_scans();
+            self.push_local(false, Reply::Scans(scans));
+            return;
+        }
         let request = ehttp::Request::get(format!("{}/api/v1/scans", self.origin));
         self.ask(Ok(request), |response| Ok(Reply::Scans(response.json()?)));
     }
 
     pub fn scan(&mut self, settings: &ScanSettings) {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            match self
+                .webusb
+                .start_pass(epson_v600::scanner::PassKind::Scan, settings)
+            {
+                Ok(active) => self.push_local(false, Reply::PassStarted(active)),
+                Err(err) => self.push_local(false, Reply::Failed(ApplianceError::Refused(err))),
+            }
+            return;
+        }
         let request = ehttp::Request::post_json(format!("{}/api/v1/scans", self.origin), settings);
         self.ask(request, |response| Ok(Reply::PassStarted(response.json()?)));
     }
 
     pub fn preview(&mut self, settings: &ScanSettings) {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            match self
+                .webusb
+                .start_pass(epson_v600::scanner::PassKind::Preview, settings)
+            {
+                Ok(active) => self.push_local(false, Reply::PassStarted(active)),
+                Err(err) => self.push_local(false, Reply::Failed(ApplianceError::Refused(err))),
+            }
+            return;
+        }
         let request = ehttp::Request::post_json(format!("{}/api/v1/preview", self.origin), settings);
         self.ask(request, |response| Ok(Reply::PassStarted(response.json()?)));
     }
 
     pub fn cancel_pass(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            let status = self.webusb.cancel_pass();
+            self.push_local(false, Reply::PassCancelled(status));
+            return;
+        }
         let request = ehttp::Request::delete(&format!("{}/api/v1/pass", self.origin));
         self.send(false, Ok(request), |response| {
             Ok(Reply::PassCancelled(response.json()?))
@@ -212,6 +373,12 @@ impl Appliance {
     }
 
     pub fn list_previews(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            let infos = self.webusb.list_previews();
+            self.push_local(false, Reply::Previews(infos));
+            return;
+        }
         let request = ehttp::Request::get(format!("{}/api/v1/previews", self.origin));
         self.send(false, Ok(request), |response| {
             Ok(Reply::Previews(response.json()?))
@@ -219,6 +386,13 @@ impl Appliance {
     }
 
     pub fn fetch_preview_by_id(&mut self, id: u64) {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            if let Some(preview) = self.webusb.preview_by_id(id) {
+                self.push_local(false, Reply::PreviewImage(preview));
+            }
+            return;
+        }
         let request = ehttp::Request::get(format!("{}/api/v1/previews/{id}", self.origin));
         let (answered, ctx) = (self.answered.clone(), self.ctx.clone());
         ehttp::fetch(request.with_timeout(None), move |response| {
@@ -254,11 +428,25 @@ impl Appliance {
     }
 
     pub fn clear_preview(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            self.webusb.clear_preview();
+            self.push_local(false, Reply::PreviewCleared);
+            return;
+        }
         let request = ehttp::Request::delete(&format!("{}/api/v1/preview", self.origin));
         self.ask(Ok(request), |_| Ok(Reply::PreviewCleared));
     }
 
     pub fn reset_scanner(&mut self, usb: bool) {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            self.awaited += 1;
+            if let Err(err) = self.webusb.reset_scanner(usb) {
+                self.push_local(true, Reply::Failed(ApplianceError::Refused(err)));
+            }
+            return;
+        }
         let request = ehttp::Request::post_json(
             format!("{}/api/v1/scanner/reset", self.origin),
             &ResetRequest { usb },
@@ -267,11 +455,27 @@ impl Appliance {
     }
 
     pub fn rename(&mut self, name: &ScanName, new_name: &ScanName) {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            match self.webusb.rename(name, new_name) {
+                Ok(scan) => self.push_local(false, Reply::Renamed(scan)),
+                Err(err) => self.push_local(false, Reply::Failed(ApplianceError::Refused(err))),
+            }
+            return;
+        }
         let request = ehttp::Request::put_json(self.scan_url(name), new_name);
         self.ask(request, |response| Ok(Reply::Renamed(response.json()?)));
     }
 
     pub fn remove(&mut self, name: ScanName) {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            match self.webusb.remove(&name) {
+                Ok(()) => self.push_local(false, Reply::Removed(name)),
+                Err(err) => self.push_local(false, Reply::Failed(ApplianceError::Refused(err))),
+            }
+            return;
+        }
         let request = ehttp::Request::delete(&self.scan_url(&name));
         self.ask(Ok(request), |_| Ok(Reply::Removed(name)));
     }

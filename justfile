@@ -18,6 +18,10 @@ ui *args:
 web-setup:
     rustup target add wasm32-unknown-unknown
 
+# Export a standalone WebUSB static site (index.html, coi-sw.js, .nojekyll) for GitHub Pages
+pages dir="dist":
+    cargo run -p epson-v600-server --example export_pages -- "{{dir}}"
+
 # Run tests, optionally filtered by name
 [positional-arguments]
 test *args:

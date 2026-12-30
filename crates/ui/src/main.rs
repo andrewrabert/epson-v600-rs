@@ -8,15 +8,33 @@ fn main() {
     std::process::exit(1);
 }
 
+/// Exported entry point invoked inside the dedicated WebUSB Web Worker.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn v600_webusb_worker_exec(
+    cmd_json: &str,
+    io_fn: &js_sys::Function,
+    sleep_fn: &js_sys::Function,
+    is_cancelled_fn: &js_sys::Function,
+    event_fn: &js_sys::Function,
+) -> String {
+    epson_v600_ui::webusb::worker_exec(cmd_json, io_fn, sleep_fn, is_cancelled_fn, event_fn)
+}
+
 /// The page is served by the appliance itself, so the appliance is wherever the page came from.
 #[cfg(target_arch = "wasm32")]
 fn main() {
     use wasm_bindgen::JsCast as _;
 
+    // When instantiated inside our WebUSB Web Worker, `window()` is None — skip UI boot.
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+
     eframe::WebLogger::init(log::LevelFilter::Info).ok();
-    wasm_bindgen_futures::spawn_local(async {
-        let canvas = web_sys::window()
-            .and_then(|window| window.document())
+    wasm_bindgen_futures::spawn_local(async move {
+        let canvas = window
+            .document()
             .and_then(|document| document.get_element_by_id("canvas"))
             .and_then(|canvas| canvas.dyn_into::<web_sys::HtmlCanvasElement>().ok())
             .expect("the served HTML document holds a canvas with the id `canvas`");

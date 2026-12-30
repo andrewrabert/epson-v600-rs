@@ -4,6 +4,8 @@ mod app;
 mod appliance;
 mod scan_page;
 mod scans_page;
+#[cfg(target_arch = "wasm32")]
+pub mod webusb;
 
 pub use app::App;
 

@@ -241,6 +241,36 @@ impl eframe::App for App {
                     self.appliance.list_scans();
                     format!("Deleted {name}")
                 }
+                #[cfg(target_arch = "wasm32")]
+                Reply::WebUsbConnected { device_name } => {
+                    self.active_pass = None;
+                    self.status_initialized = false;
+                    self.last_handled_pass_id = None;
+                    self.cancel_requested_for = None;
+                    self.scan_page.clear_live_preview();
+                    self.scan_page.clear_previews();
+                    self.appliance.list_previews();
+                    self.appliance.list_scans();
+                    format!("Connected via WebUSB: {device_name}")
+                }
+                #[cfg(target_arch = "wasm32")]
+                Reply::WebUsbDisconnected => {
+                    self.active_pass = None;
+                    self.status_initialized = false;
+                    self.last_handled_pass_id = None;
+                    self.cancel_requested_for = None;
+                    self.scan_page.clear_live_preview();
+                    self.scan_page.clear_previews();
+                    if !self.appliance.is_standalone_usb() {
+                        self.appliance.list_previews();
+                        if self.page == Page::Scans {
+                            self.appliance.list_scans();
+                        }
+                    } else {
+                        self.scans_page.list(Vec::new());
+                    }
+                    "Disconnected WebUSB scanner".to_owned()
+                }
                 Reply::Failed(error) => {
                     self.notices.push(Notice {
                         text: error.to_string(),
@@ -275,6 +305,43 @@ impl eframe::App for App {
                         }
                     }
                 }
+                #[cfg(target_arch = "wasm32")]
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    use crate::webusb::WebUsbSupport;
+                    let busy = self.active_pass.is_some();
+                    if self.appliance.webusb_is_connected() {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Disconnect USB"))
+                            .on_hover_text("Release the local WebUSB scanner and return to appliance mode")
+                            .clicked()
+                        {
+                            self.appliance.disconnect_webusb();
+                        }
+                        if let Some(label) = self.appliance.webusb_device_label() {
+                            ui.colored_label(Color32::from_rgb(102, 187, 106), format!("USB: {label}"));
+                        }
+                    } else if self.appliance.webusb_support() == WebUsbSupport::Available {
+                        let connecting = self.appliance.webusb_is_connecting();
+                        let label = if connecting {
+                            "Connecting..."
+                        } else {
+                            "Connect USB"
+                        };
+                        let btn = if self.appliance.is_standalone_usb() {
+                            egui::Button::new(egui::RichText::new(label).color(Color32::WHITE))
+                                .fill(Color32::from_rgb(25, 118, 210))
+                        } else {
+                            egui::Button::new(label)
+                        };
+                        if ui
+                            .add_enabled(!busy && !connecting, btn)
+                            .on_hover_text("Connect directly to a locally plugged-in Epson V600 over WebUSB")
+                            .clicked()
+                        {
+                            self.appliance.connect_webusb();
+                        }
+                    }
+                });
             });
         });
 
@@ -284,6 +351,22 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let Some(active) = &self.active_pass else {
+                        #[cfg(target_arch = "wasm32")]
+                        if self.appliance.is_standalone_usb() && !self.appliance.webusb_is_connected() {
+                            use crate::webusb::WebUsbSupport;
+                            match self.appliance.webusb_support() {
+                                WebUsbSupport::Available => {
+                                    ui.weak("No USB scanner connected — click Connect USB");
+                                }
+                                WebUsbSupport::NoWebUsb => {
+                                    ui.weak("WebUSB requires Chrome, Edge, or Brave over HTTPS");
+                                }
+                                WebUsbSupport::NotCrossOriginIsolated => {
+                                    ui.weak("Waiting for Cross-Origin Isolation (COOP/COEP)...");
+                                }
+                            }
+                            return;
+                        }
                         ui.weak("Ready");
                         return;
                     };
@@ -394,6 +477,56 @@ impl eframe::App for App {
                         self.appliance.reset_scanner(true);
                     }
                 });
+                #[cfg(target_arch = "wasm32")]
+                {
+                    use crate::webusb::WebUsbSupport;
+                    ui.separator();
+                    ui.strong("Local USB (WebUSB)");
+                    match self.appliance.webusb_support() {
+                        WebUsbSupport::Available => {
+                            if let Some(label) = self.appliance.webusb_device_label() {
+                                ui.label(format!("Connected directly to: {label}"));
+                                ui.weak(
+                                    "Scans are kept in browser memory until downloaded or closed.",
+                                );
+                                if ui
+                                    .add_enabled(!busy, egui::Button::new("Disconnect USB"))
+                                    .clicked()
+                                {
+                                    self.appliance.disconnect_webusb();
+                                }
+                            } else {
+                                ui.weak(
+                                    "Connect directly to a locally plugged-in Epson V600 (04b8:013a) without a server.",
+                                );
+                                let connecting = self.appliance.webusb_is_connecting();
+                                if ui
+                                    .add_enabled(
+                                        !busy && !connecting,
+                                        egui::Button::new(if connecting {
+                                            "Connecting..."
+                                        } else {
+                                            "Connect USB scanner"
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    self.appliance.connect_webusb();
+                                }
+                            }
+                        }
+                        WebUsbSupport::NoWebUsb => {
+                            ui.weak(
+                                "Unavailable: WebUSB requires a Chromium browser (Chrome, Edge, Brave) over HTTPS or localhost.",
+                            );
+                        }
+                        WebUsbSupport::NotCrossOriginIsolated => {
+                            ui.weak(
+                                "Unavailable: page is not Cross-Origin Isolated (requires COOP: same-origin and COEP: require-corp headers).",
+                            );
+                        }
+                    }
+                }
                 ui.separator();
                 ui.label(format!("{} {}", epson_v600::APP_NAME, epson_v600::APP_VERSION));
             }

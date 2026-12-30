@@ -2045,7 +2045,7 @@ pub fn run_shading(usb: &mut V600Usb, ctx: &mut ScanContext) -> Result<(), Strin
     usb.cmd_lamp(lamp_off_cmd)?;
     if ctx.is_ir {
         // SYMBOL_675: allow 300 ms optical decay after turning IR emitter off before dark capture
-        crate::usb::hw_sleep_ms(300);
+        usb.sleep_ms(300);
     }
 
     if is_tpu_neg {
