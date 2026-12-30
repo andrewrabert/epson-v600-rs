@@ -70,7 +70,7 @@ impl App {
                 },
             });
         let mut appliance = Appliance::at(origin, cc.egui_ctx.clone());
-        appliance.fetch_preview();
+        appliance.list_previews();
         Self {
             appliance,
             page: Page::Scan,
@@ -119,7 +119,7 @@ impl App {
         match status.active {
             Some(mut active) => {
                 if self.active_pass.as_ref().map(|p| p.id) != Some(active.id) {
-                    self.scan_page.clear_live_preview();
+                    self.scan_page.on_pass_started(&active);
                     self.cancel_requested_for = None;
                 }
                 if self.cancel_requested_for == Some(active.id) {
@@ -141,23 +141,27 @@ impl App {
         {
             self.last_handled_pass_id = Some(finished.id);
             match finished.outcome {
-                PassOutcome::Scanned { scan } => {
-                    // A scan leaves a new preview of the bed behind as well.
-                    self.appliance.fetch_preview();
+                PassOutcome::Scanned { scans } => {
+                    // A scan leaves updated previews behind as well.
+                    self.appliance.list_previews();
                     if self.preferences.show_scans_after_scan {
                         self.page = Page::Scans;
                         self.appliance.list_scans();
                     } else if self.page == Page::Scans {
                         self.appliance.list_scans();
                     }
+                    let text = match scans.as_slice() {
+                        [single] => format!("Scanned {}", single.name),
+                        many => format!("Scanned {} files", many.len()),
+                    };
                     self.notices.push(Notice {
-                        text: format!("Scanned {}", scan.name),
+                        text,
                         kind: NoticeKind::Done,
                         until: now + 3.0,
                     });
                 }
                 PassOutcome::Previewed => {
-                    self.appliance.fetch_preview();
+                    self.appliance.list_previews();
                 }
                 PassOutcome::Cancelled => {
                     let what = match finished.kind {
@@ -191,14 +195,20 @@ impl eframe::App for App {
                     self.scans_page.list(scans);
                     continue;
                 }
-                Reply::Preview(preview) => {
-                    self.scan_page.show_preview(ctx, preview);
+                Reply::Previews(infos) => {
+                    for missing_id in self.scan_page.sync_previews(&infos) {
+                        self.appliance.fetch_preview_by_id(missing_id);
+                    }
+                    continue;
+                }
+                Reply::PreviewImage(preview) => {
+                    self.scan_page.insert_preview(ctx, preview);
                     continue;
                 }
                 Reply::PassStarted(active) => {
                     self.status_initialized = true;
                     if self.active_pass.as_ref().map(|p| p.id) != Some(active.id) {
-                        self.scan_page.clear_live_preview();
+                        self.scan_page.on_pass_started(&active);
                         self.cancel_requested_for = None;
                     }
                     self.active_pass = Some(active);
@@ -213,7 +223,7 @@ impl eframe::App for App {
                     continue;
                 }
                 Reply::PreviewCleared => {
-                    self.scan_page.show_preview(ctx, None);
+                    self.scan_page.clear_previews();
                     "Deleted preview".to_owned()
                 }
                 Reply::Renamed(scan) => {
@@ -281,7 +291,15 @@ impl eframe::App for App {
                         PassKind::Preview => "Preview",
                     };
                     if !compact {
-                        ui.strong(format!("{kind} ({})", active.area.source()));
+                        if active.crops.len() > 1 {
+                            ui.strong(format!(
+                                "{kind} ({}, {} crops)",
+                                active.area.source(),
+                                active.crops.len()
+                            ));
+                        } else {
+                            ui.strong(format!("{kind} ({})", active.area.source()));
+                        }
                     }
 
                     let pct = (active.progress() * 100.0).round() as u32;
@@ -400,7 +418,7 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let remembered = Remembered {
-            settings: self.scan_page.settings,
+            settings: self.scan_page.settings.clone(),
             preferences: self.preferences,
         };
         eframe::set_value(storage, Self::REMEMBERED, &remembered);

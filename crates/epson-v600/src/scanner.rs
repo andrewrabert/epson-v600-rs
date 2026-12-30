@@ -578,11 +578,214 @@ impl Rotation {
     }
 }
 
-/// Everything a scan is made with.
-#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+/// A single scan crop on a source's bed together with its clockwise output rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ScanSettings {
+pub struct Crop {
     pub area: ScanArea,
+    #[serde(default)]
+    pub rotation: Rotation,
+}
+
+impl Crop {
+    pub fn new(area: ScanArea, rotation: Rotation) -> Self {
+        Self { area, rotation }
+    }
+
+    pub fn whole(source: Source) -> Self {
+        Self {
+            area: ScanArea::whole(source),
+            rotation: Rotation::Deg0,
+        }
+    }
+}
+
+impl Default for Crop {
+    fn default() -> Self {
+        Self::whole(Source::default())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CropsError {
+    #[error("at least one scan crop is required")]
+    Empty,
+    #[error("all scan crops must share the same source ({expected}, found {found})")]
+    MixedSources { expected: Source, found: Source },
+}
+
+/// One or more crops on the same source's bed.
+///
+/// Cannot be empty, and every crop lies on the same source's bed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Crop>", into = "Vec<Crop>")]
+pub struct Crops(Vec<Crop>);
+
+impl Crops {
+    pub fn single(crop: Crop) -> Self {
+        Self(vec![crop])
+    }
+
+    pub fn whole(source: Source) -> Self {
+        Self(vec![Crop::whole(source)])
+    }
+
+    pub fn from_vec(crops: Vec<Crop>) -> Result<Self, CropsError> {
+        let Some(first) = crops.first() else {
+            return Err(CropsError::Empty);
+        };
+        let expected = first.area.source();
+        if let Some(mismatch) = crops.iter().find(|crop| crop.area.source() != expected) {
+            return Err(CropsError::MixedSources {
+                expected,
+                found: mismatch.area.source(),
+            });
+        }
+        Ok(Self(crops))
+    }
+
+    pub fn source(&self) -> Source {
+        self.0[0].area.source()
+    }
+
+    pub fn as_slice(&self) -> &[Crop] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    pub fn first(&self) -> &Crop {
+        &self.0[0]
+    }
+
+    pub fn get(&self, index: usize) -> Option<&Crop> {
+        self.0.get(index)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, Crop> {
+        self.0.iter()
+    }
+
+    /// Whether there is only a single crop covering the entire bed of its source.
+    pub fn is_whole_single(&self) -> bool {
+        self.0.len() == 1 && self.0[0].area.is_whole()
+    }
+
+    /// The smallest axis-aligned area on the bed containing every crop.
+    pub fn bounding_area(&self) -> ScanArea {
+        let source = self.source();
+        let mut left = f64::INFINITY;
+        let mut top = f64::INFINITY;
+        let mut right = f64::NEG_INFINITY;
+        let mut bottom = f64::NEG_INFINITY;
+        for crop in &self.0 {
+            left = left.min(crop.area.left());
+            top = top.min(crop.area.top());
+            right = right.max(crop.area.left() + crop.area.width());
+            bottom = bottom.max(crop.area.top() + crop.area.height());
+        }
+        ScanArea::clamped(source, left, top, right - left, bottom - top)
+    }
+
+    /// The shared rotation if all crops use the same rotation, or `None` if mixed.
+    pub fn common_rotation(&self) -> Option<Rotation> {
+        let first = self.0[0].rotation;
+        self.0.iter().all(|c| c.rotation == first).then_some(first)
+    }
+
+    pub fn push(&mut self, crop: Crop) -> Result<(), CropsError> {
+        let expected = self.source();
+        if crop.area.source() != expected {
+            return Err(CropsError::MixedSources {
+                expected,
+                found: crop.area.source(),
+            });
+        }
+        self.0.push(crop);
+        Ok(())
+    }
+
+    pub fn set_area(&mut self, index: usize, area: ScanArea) -> Result<(), CropsError> {
+        let expected = self.source();
+        if area.source() != expected {
+            return Err(CropsError::MixedSources {
+                expected,
+                found: area.source(),
+            });
+        }
+        if let Some(crop) = self.0.get_mut(index) {
+            crop.area = area;
+        }
+        Ok(())
+    }
+
+    pub fn set_rotation(&mut self, index: usize, rotation: Rotation) {
+        if let Some(crop) = self.0.get_mut(index) {
+            crop.rotation = rotation;
+        }
+    }
+
+    /// Removes the crop at `index` if more than one crop exists.
+    pub fn remove(&mut self, index: usize) -> bool {
+        if self.0.len() <= 1 || index >= self.0.len() {
+            return false;
+        }
+        self.0.remove(index);
+        true
+    }
+
+    /// Switches all crops to `source`, keeping whole-bed selection whole or clamping each crop.
+    pub fn set_source(&mut self, source: Source) {
+        if self.source() == source {
+            return;
+        }
+        if self.is_whole_single() {
+            self.0[0].area = ScanArea::whole(source);
+        } else {
+            for crop in &mut self.0 {
+                crop.area = ScanArea::clamped(
+                    source,
+                    crop.area.left(),
+                    crop.area.top(),
+                    crop.area.width(),
+                    crop.area.height(),
+                );
+            }
+        }
+    }
+}
+
+impl Default for Crops {
+    fn default() -> Self {
+        Self::whole(Source::default())
+    }
+}
+
+impl TryFrom<Vec<Crop>> for Crops {
+    type Error = CropsError;
+
+    fn try_from(crops: Vec<Crop>) -> Result<Self, Self::Error> {
+        Self::from_vec(crops)
+    }
+}
+
+impl From<Crops> for Vec<Crop> {
+    fn from(crops: Crops) -> Self {
+        crops.0
+    }
+}
+
+/// Everything a scan is made with.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(try_from = "ScanSettingsWire", rename_all = "camelCase")]
+pub struct ScanSettings {
+    pub crops: Crops,
     pub mode: Mode,
     pub depth: Depth,
     pub resolution: Resolution,
@@ -590,8 +793,62 @@ pub struct ScanSettings {
     pub gamma_correction: GammaCorrection,
     pub color_correction: ColorCorrection,
     pub color_space: ColorSpace,
+}
+
+impl ScanSettings {
+    pub fn source(&self) -> Source {
+        self.crops.source()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScanSettingsWire {
+    crops: Option<Crops>,
+    area: Option<ScanArea>,
     #[serde(default)]
-    pub rotation: Rotation,
+    rotation: Rotation,
+    mode: Mode,
+    depth: Depth,
+    resolution: Resolution,
+    format: Format,
+    gamma_correction: GammaCorrection,
+    color_correction: ColorCorrection,
+    color_space: ColorSpace,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("scan settings must specify 'crops'")]
+pub struct ScanSettingsError;
+
+impl TryFrom<ScanSettingsWire> for ScanSettings {
+    type Error = ScanSettingsError;
+
+    fn try_from(wire: ScanSettingsWire) -> Result<Self, Self::Error> {
+        let crops = match (wire.crops, wire.area) {
+            (Some(crops), _) => crops,
+            (None, Some(area)) => Crops::single(Crop::new(area, wire.rotation)),
+            (None, None) => return Err(ScanSettingsError),
+        };
+        Ok(Self {
+            crops,
+            mode: wire.mode,
+            depth: wire.depth,
+            resolution: wire.resolution,
+            format: wire.format,
+            gamma_correction: wire.gamma_correction,
+            color_correction: wire.color_correction,
+            color_space: wire.color_space,
+        })
+    }
+}
+
+/// Metadata for one stored in-memory preview on the appliance.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreviewInfo {
+    pub id: u64,
+    pub area: ScanArea,
 }
 
 /// Whether a pass produces a saved scan or only updates the bed preview.
@@ -620,9 +877,10 @@ pub enum PassStage {
 pub struct ActivePass {
     pub id: u64,
     pub kind: PassKind,
+    /// Bounding hardware area being scanned in this pass.
     pub area: ScanArea,
-    #[serde(default)]
-    pub rotation: Rotation,
+    /// Individual crops being captured in this pass.
+    pub crops: Crops,
     pub stage: PassStage,
     /// Output scanlines received so far.
     pub lines_done: u32,
@@ -642,6 +900,11 @@ impl ActivePass {
         } else {
             (self.lines_done as f32 / self.total_lines as f32).clamp(0.0, 1.0)
         }
+    }
+
+    /// The rotation to display the active pass in (shared rotation if uniform, otherwise 0°).
+    pub fn view_rotation(&self) -> Rotation {
+        self.crops.common_rotation().unwrap_or(Rotation::Deg0)
     }
 }
 
@@ -700,7 +963,7 @@ impl PreviewStrip {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum PassOutcome {
-    Scanned { scan: Scan },
+    Scanned { scans: Vec<Scan> },
     Previewed,
     Cancelled,
     Failed { message: String },
@@ -733,7 +996,10 @@ mod tests {
         assert_eq!(
             json,
             serde_json::json!({
-                "area": {"source": "Flatbed", "left": 0.0, "top": 0.0, "width": 215.9, "height": 297.18},
+                "crops": [{
+                    "area": {"source": "Flatbed", "left": 0.0, "top": 0.0, "width": 215.9, "height": 297.18},
+                    "rotation": "0°",
+                }],
                 "mode": "Color",
                 "depth": "8",
                 "resolution": "400",
@@ -741,15 +1007,14 @@ mod tests {
                 "gammaCorrection": "2.2",
                 "colorCorrection": "yes",
                 "colorSpace": "sRGB IEC61966-2.1",
-                "rotation": "0°",
             })
         );
     }
 
     #[test]
-    fn settings_without_rotation_default_to_zero_degrees() {
+    fn legacy_single_area_settings_still_deserialize() {
         let json = serde_json::json!({
-            "area": {"source": "Flatbed", "left": 0.0, "top": 0.0, "width": 215.9, "height": 297.18},
+            "area": {"source": "Flatbed", "left": 10.0, "top": 20.0, "width": 50.0, "height": 60.0},
             "mode": "Color",
             "depth": "8",
             "resolution": "400",
@@ -757,9 +1022,42 @@ mod tests {
             "gammaCorrection": "2.2",
             "colorCorrection": "yes",
             "colorSpace": "sRGB IEC61966-2.1",
+            "rotation": "90°",
         });
         let settings: ScanSettings = serde_json::from_value(json).unwrap();
-        assert_eq!(settings.rotation, Rotation::Deg0);
+        assert_eq!(settings.crops.len(), 1);
+        assert_eq!(
+            settings.crops.first().area,
+            ScanArea::clamped(Source::Flatbed, 10.0, 20.0, 50.0, 60.0)
+        );
+        assert_eq!(settings.crops.first().rotation, Rotation::Deg90);
+    }
+
+    #[test]
+    fn crops_rejects_empty_and_mixed_sources_and_computes_bounding_area() {
+        assert!(serde_json::from_str::<Crops>("[]").is_err());
+        let mixed = serde_json::json!([
+            {"area": {"source": "Flatbed", "left": 0, "top": 0, "width": 20, "height": 20}},
+            {"area": {"source": "Transparency Unit", "left": 0, "top": 0, "width": 20, "height": 20}},
+        ]);
+        assert!(serde_json::from_value::<Crops>(mixed).is_err());
+
+        let c1 = Crop::new(
+            ScanArea::clamped(Source::Flatbed, 10.0, 20.0, 30.0, 40.0),
+            Rotation::Deg0,
+        );
+        let c2 = Crop::new(
+            ScanArea::clamped(Source::Flatbed, 50.0, 10.0, 40.0, 80.0),
+            Rotation::Deg90,
+        );
+        let crops = Crops::from_vec(vec![c1, c2]).unwrap();
+        assert_eq!(crops.source(), Source::Flatbed);
+        assert_eq!(crops.common_rotation(), None);
+        let bbox = crops.bounding_area();
+        assert!((bbox.left() - 10.0).abs() < 1e-6);
+        assert!((bbox.top() - 10.0).abs() < 1e-6);
+        assert!((bbox.width() - 80.0).abs() < 1e-6);
+        assert!((bbox.height() - 80.0).abs() < 1e-6);
     }
 
     #[test]
@@ -781,7 +1079,17 @@ mod tests {
     #[test]
     fn settings_survive_the_wire() {
         let settings = ScanSettings {
-            area: ScanArea::clamped(Source::TransparencyUnit, 10.0, 20.0, 30.0, 40.0),
+            crops: Crops::from_vec(vec![
+                Crop::new(
+                    ScanArea::clamped(Source::TransparencyUnit, 10.0, 20.0, 30.0, 40.0),
+                    Rotation::Deg90,
+                ),
+                Crop::new(
+                    ScanArea::clamped(Source::TransparencyUnit, 10.0, 70.0, 30.0, 40.0),
+                    Rotation::Deg270,
+                ),
+            ])
+            .unwrap(),
             format: Format::JpegXl,
             ..ScanSettings::default()
         };
@@ -844,12 +1152,13 @@ mod tests {
 
     #[test]
     fn scanner_status_survives_the_wire() {
+        let area = ScanArea::clamped(Source::Flatbed, 10.0, 20.0, 100.0, 150.0);
         let status = ScannerStatus {
             active: Some(ActivePass {
                 id: 3,
                 kind: PassKind::Scan,
-                area: ScanArea::clamped(Source::Flatbed, 10.0, 20.0, 100.0, 150.0),
-                rotation: Rotation::Deg90,
+                area,
+                crops: Crops::single(Crop::new(area, Rotation::Deg90)),
                 stage: PassStage::Scanning,
                 lines_done: 500,
                 total_lines: 1000,

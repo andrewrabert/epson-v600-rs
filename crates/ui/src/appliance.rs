@@ -6,14 +6,17 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui;
 use epson_v600::scan::{Scan, ScanName};
-use epson_v600::scanner::{ActivePass, PreviewStrip, ScanArea, ScanSettings, ScannerStatus, Source};
+use epson_v600::scanner::{
+    ActivePass, PreviewInfo, PreviewStrip, ScanArea, ScanSettings, ScannerStatus, Source,
+};
 use ewebsock::{WsEvent, WsMessage, WsReceiver, WsSender};
 
 const WS_RECONNECT_DELAY_SECS: f64 = 2.0;
 const PREVIEW_AREA_HEADER: &str = "x-preview-area";
 
-/// A stored preview fetched from the appliance: the scanned area and its JPEG bytes.
+/// A stored preview fetched from the appliance: its ID, scanned area, and JPEG bytes.
 pub struct Preview {
+    pub id: u64,
     pub area: ScanArea,
     pub jpeg: Vec<u8>,
 }
@@ -46,8 +49,10 @@ pub enum Reply {
     PassCancelled(ScannerStatus),
     /// An incremental horizontal JPEG strip of the active pass's preview.
     PreviewStrip(PreviewStrip),
-    /// The preview of the last scanned/previewed area, if the appliance keeps one.
-    Preview(Option<Preview>),
+    /// Metadata of all stored previews currently kept on the appliance.
+    Previews(Vec<PreviewInfo>),
+    /// One fetched stored preview JPEG.
+    PreviewImage(Preview),
     PreviewCleared,
     Renamed(Scan),
     Removed(ScanName),
@@ -203,22 +208,45 @@ impl Appliance {
         });
     }
 
-    pub fn fetch_preview(&mut self) {
-        let request = ehttp::Request::get(format!("{}/api/v1/preview", self.origin));
-        self.ask(Ok(request), |response| {
-            Ok(Reply::Preview(match response.status {
-                204 => None,
-                _ => {
-                    let area = match response.headers.get(PREVIEW_AREA_HEADER) {
-                        Some(raw) => serde_json::from_str::<ScanArea>(raw)?,
-                        None => ScanArea::whole(Source::Flatbed),
-                    };
-                    Some(Preview {
-                        area,
-                        jpeg: response.bytes,
-                    })
+    pub fn list_previews(&mut self) {
+        let request = ehttp::Request::get(format!("{}/api/v1/previews", self.origin));
+        self.send(false, Ok(request), |response| {
+            Ok(Reply::Previews(response.json()?))
+        });
+    }
+
+    pub fn fetch_preview_by_id(&mut self, id: u64) {
+        let request = ehttp::Request::get(format!("{}/api/v1/previews/{id}", self.origin));
+        let (answered, ctx) = (self.answered.clone(), self.ctx.clone());
+        ehttp::fetch(request.with_timeout(None), move |response| {
+            let reply = match response {
+                Err(unreachable) => Reply::Failed(ApplianceError::Unreachable(unreachable)),
+                // A preview may be evicted/cleared while its fetch is in flight; ignore 404.
+                Ok(response) if response.status == 404 => return,
+                Ok(response) if !response.ok => {
+                    let reason = response.text().unwrap_or(&response.status_text).to_owned();
+                    Reply::Failed(ApplianceError::Refused(reason))
                 }
-            }))
+                Ok(response) => {
+                    let parsed = match response.headers.get(PREVIEW_AREA_HEADER) {
+                        Some(raw) => serde_json::from_str::<ScanArea>(raw).map_err(ApplianceError::from),
+                        None => Ok(ScanArea::whole(Source::Flatbed)),
+                    };
+                    match parsed {
+                        Ok(area) => Reply::PreviewImage(Preview {
+                            id,
+                            area,
+                            jpeg: response.bytes,
+                        }),
+                        Err(err) => Reply::Failed(err),
+                    }
+                }
+            };
+            let _ = answered.send(PendingReply {
+                foreground: false,
+                reply,
+            });
+            ctx.request_repaint();
         });
     }
 

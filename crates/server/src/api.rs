@@ -73,6 +73,8 @@ pub fn router(appliance: Arc<Appliance>) -> Router {
             "/api/v1/preview",
             get(preview_image).post(preview).delete(clear_preview),
         )
+        .route("/api/v1/previews", get(preview_list))
+        .route("/api/v1/previews/{id}", get(preview_by_id))
         .route("/api/v1/pass", get(pass_status).delete(cancel_pass))
         .route("/api/v1/pass/ws", get(pass_ws))
         .layer(TraceLayer::new_for_http())
@@ -143,25 +145,44 @@ async fn thumbnail(
 }
 
 /// Response header carrying the JSON-encoded [`ScanArea`](epson_v600::scanner::ScanArea)
-/// covered by the JPEG returned from `GET /api/v1/preview`.
+/// covered by the JPEG returned from preview endpoints.
 const PREVIEW_AREA_HEADER: &str = "x-preview-area";
 
-/// Answers with the preview of the last scanned/previewed region, or with no content when none is kept.
+fn preview_jpeg_response(preview: crate::scanner::PreviewImage) -> Response {
+    let area = serde_json::to_string(&preview.area).expect("ScanArea always serializes to JSON");
+    (
+        [
+            (header::CONTENT_TYPE, "image/jpeg".to_owned()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+            (header::HeaderName::from_static(PREVIEW_AREA_HEADER), area),
+        ],
+        preview.jpeg,
+    )
+        .into_response()
+}
+
+/// Answers with the most recent preview image, or with no content when none is kept.
 async fn preview_image(State(appliance): State<Arc<Appliance>>) -> Response {
     match appliance.scanner.preview_image().await {
-        Some(preview) => {
-            let area = serde_json::to_string(&preview.area).expect("ScanArea always serializes to JSON");
-            (
-                [
-                    (header::CONTENT_TYPE, "image/jpeg".to_owned()),
-                    (header::CACHE_CONTROL, "no-store".to_owned()),
-                    (header::HeaderName::from_static(PREVIEW_AREA_HEADER), area),
-                ],
-                preview.jpeg,
-            )
-                .into_response()
-        }
+        Some(preview) => preview_jpeg_response(preview),
         None => ([(header::CACHE_CONTROL, "no-store")], StatusCode::NO_CONTENT).into_response(),
+    }
+}
+
+/// Lists all stored previews currently held in memory, ordered oldest-to-newest.
+async fn preview_list(State(appliance): State<Arc<Appliance>>) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(appliance.scanner.preview_infos().await),
+    )
+        .into_response()
+}
+
+/// Fetches a single stored preview JPEG by ID.
+async fn preview_by_id(State(appliance): State<Arc<Appliance>>, Named(id): Named<u64>) -> Response {
+    match appliance.scanner.preview_by_id(id).await {
+        Some(preview) => preview_jpeg_response(preview),
+        None => ([(header::CACHE_CONTROL, "no-store")], StatusCode::NOT_FOUND).into_response(),
     }
 }
 
@@ -325,7 +346,7 @@ mod tests {
 
     #[tokio::test]
     async fn preview_endpoint_includes_scanned_area_header() {
-        use epson_v600::scanner::{ScanArea, Source};
+        use epson_v600::scanner::{Crop, Crops, PreviewInfo, Rotation, ScanArea, Source};
         use esint_v600::usb::UsbTransport;
         use v600_harness::types::{ScanScenario, UsbTransport as HarnessUsb};
         use v600_harness::virtual_v600::VirtualV600;
@@ -358,7 +379,7 @@ mod tests {
         );
         let area = ScanArea::clamped(Source::Flatbed, 25.0, 40.0, 50.0, 30.0);
         let settings = ScanSettings {
-            area,
+            crops: Crops::single(Crop::new(area, Rotation::Deg0)),
             ..ScanSettings::default()
         };
         scanner.preview(&settings).await.unwrap();
@@ -367,12 +388,27 @@ mod tests {
             archive: Archive::new(dir.path().join("scans"), dir.path().join("thumbnails")),
             scanner,
         });
-        let resp = preview_image(State(appliance)).await;
+        let resp = preview_image(State(Arc::clone(&appliance))).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/jpeg");
         let area_header = resp.headers()[PREVIEW_AREA_HEADER].to_str().unwrap();
         assert_eq!(serde_json::from_str::<ScanArea>(area_header).unwrap(), area);
         let jpeg = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
         assert_eq!(&jpeg[0..2], &[0xFF, 0xD8]);
+
+        let list_resp = preview_list(State(Arc::clone(&appliance))).await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let infos: Vec<PreviewInfo> = serde_json::from_slice(&list_bytes).unwrap();
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].area, area);
+
+        let by_id = preview_by_id(State(Arc::clone(&appliance)), Named(infos[0].id)).await;
+        assert_eq!(by_id.status(), StatusCode::OK);
+        assert_eq!(by_id.headers()[header::CONTENT_TYPE], "image/jpeg");
+        let missing = preview_by_id(State(appliance), Named(9999)).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 }

@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use epson_v600::scan::{ScanName, ScanNameError};
 use epson_v600::scanner::{
-    ActivePass, FinishedPass, PassKind, PassOutcome, PassStage, PreviewStrip, Resolution, ScanArea,
-    ScanSettings, ScannerStatus, Source,
+    ActivePass, Crop, FinishedPass, PassKind, PassOutcome, PassStage, PreviewInfo, PreviewStrip, Resolution,
+    ScanArea, ScanSettings, ScannerStatus, Source,
 };
 use esint_v600::driver::{ColorMode, GammaConfig, ScanConfig, ScanSetupStage, ScanSource, V600Driver};
 use esint_v600::usb::UsbTransport;
@@ -23,10 +23,10 @@ use esint_v600::usb::UsbTransport;
 use crate::EMBEDDED_FIRMWARE;
 use crate::archive::Archive;
 use crate::imaging::{
-    ColorProcessor, JpegOptions, PREVIEW_MAX_SIDE, RotatingScanEncoder, ScanFileEncoder, StreamingRgbResizer,
-    THUMBNAIL_MAX_SIDE, VerticalResampler, encode_jpeg_to_writer, encode_mode_and_depth,
-    encoded_bytes_per_pixel, fit_within_dimensions, format_extension, rotate_pixels, rotated_dimensions,
-    unpack_u16_le,
+    ColorProcessor, JpegOptions, PREVIEW_MAX_SIDE, ROTATE_IN_MEMORY_LIMIT, RotatingScanEncoder,
+    ScanFileEncoder, StreamingRgbResizer, THUMBNAIL_MAX_SIDE, VerticalResampler, encode_jpeg_to_writer,
+    encode_mode_and_depth, encoded_bytes_per_pixel, fit_within_dimensions, format_extension, rotate_pixels,
+    rotated_dimensions, unpack_u16_le,
 };
 use crate::usbfs::{UsbfsTransport, select_device};
 
@@ -42,12 +42,15 @@ const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 /// Capacity of the incremental preview strip broadcast channel.
 const STRIP_BROADCAST_CAPACITY: usize = 64;
 
+/// Maximum number of stored in-memory previews kept across passes.
+const MAX_STORED_PREVIEWS: usize = 32;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 type TransportOpener =
     Arc<dyn Fn(Duration, Arc<AtomicBool>) -> Result<Box<dyn UsbTransport>, String> + Send + Sync>;
 
-type PassCompletion = tokio::sync::oneshot::Receiver<Result<Option<ScanName>, ScannerError>>;
+type PassCompletion = tokio::sync::oneshot::Receiver<Result<Vec<ScanName>, ScannerError>>;
 
 #[derive(Debug, Clone)]
 pub struct ScannerConfig {
@@ -196,17 +199,62 @@ impl PassProgressUpdater {
     }
 }
 
-/// The stored preview of the last pass: the scanned area and its JPEG image.
+/// A stored in-memory preview: its unique ID, the scanned bed area, and its JPEG image.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreviewImage {
+    pub id: u64,
     pub area: ScanArea,
     pub jpeg: Vec<u8>,
+}
+
+impl PreviewImage {
+    pub fn info(&self) -> PreviewInfo {
+        PreviewInfo {
+            id: self.id,
+            area: self.area,
+        }
+    }
+}
+
+struct PreviewStore {
+    next_id: u64,
+    entries: Vec<PreviewImage>,
+}
+
+impl Default for PreviewStore {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl PreviewStore {
+    fn push_batch(&mut self, batch: Vec<(ScanArea, Vec<u8>)>) {
+        for (area, jpeg) in batch {
+            // Any older preview on the same source completely covered by the new one is obsolete.
+            self.entries.retain(|old| !area.contains(old.area));
+            let id = self.next_id;
+            self.next_id += 1;
+            self.entries.push(PreviewImage { id, area, jpeg });
+        }
+        while self.entries.len() > MAX_STORED_PREVIEWS {
+            // Prefer keeping whole-bed base previews over older partial crop previews.
+            let drop_idx = self.entries.iter().position(|p| !p.area.is_whole()).unwrap_or(0);
+            self.entries.remove(drop_idx);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 pub struct Scanner {
     config: ScannerConfig,
     lock: Arc<tokio::sync::Mutex<()>>,
-    preview: Arc<tokio::sync::RwLock<Option<PreviewImage>>>,
+    previews: Arc<tokio::sync::RwLock<PreviewStore>>,
     state: Arc<Mutex<PassState>>,
     status_tx: tokio::sync::watch::Sender<ScannerStatus>,
     strip_tx: tokio::sync::broadcast::Sender<Arc<PreviewStrip>>,
@@ -265,12 +313,11 @@ fn resolution_dpi(resolution: Resolution) -> u32 {
     }
 }
 
-/// Map a domain [`ScanSettings`] + target DPI to a hardware [`ScanConfig`] and desired output height.
+/// Map a physical [`ScanArea`] + target DPI to a hardware [`ScanConfig`] and desired output height.
 ///
 /// The hardware always captures 16-bit linear RGB so gamma, ICC color management,
 /// and Gray/Binary conversion happen in full 16-bit precision.
-fn build_hw_scan_config(settings: &ScanSettings, target_dpi: u32) -> (ScanConfig, u32) {
-    let area = settings.area;
+fn build_hw_scan_config(area: ScanArea, target_dpi: u32) -> (ScanConfig, u32) {
     let hw_source = match area.source() {
         Source::Flatbed => ScanSource::Flatbed,
         Source::TransparencyUnit => ScanSource::TpuPositive,
@@ -322,6 +369,43 @@ fn build_hw_scan_config(settings: &ScanSettings, target_dpi: u32) -> (ScanConfig
     (cfg, out_height)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CropPixelRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+fn crop_pixel_rect(
+    bounding: ScanArea,
+    crop_area: ScanArea,
+    target_dpi: u32,
+    out_width: u32,
+    out_height: u32,
+    is_single: bool,
+) -> CropPixelRect {
+    if is_single {
+        return CropPixelRect {
+            x: 0,
+            y: 0,
+            width: out_width,
+            height: out_height,
+        };
+    }
+    let rel_left_mm = (crop_area.left() - bounding.left()).max(0.0);
+    let rel_top_mm = (crop_area.top() - bounding.top()).max(0.0);
+    let x = (((rel_left_mm / 25.4) * target_dpi as f64).round() as u32).min(out_width - 1);
+    let y = (((rel_top_mm / 25.4) * target_dpi as f64).round() as u32).min(out_height - 1);
+    let width = (((crop_area.width() / 25.4) * target_dpi as f64).round() as u32)
+        .max(1)
+        .min(out_width - x);
+    let height = (((crop_area.height() / 25.4) * target_dpi as f64).round() as u32)
+        .max(1)
+        .min(out_height - y);
+    CropPixelRect { x, y, width, height }
+}
+
 fn staging_file(dir: &Path, prefix: &str) -> io::Result<TempFileGuard> {
     fs::create_dir_all(dir)?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -329,22 +413,33 @@ fn staging_file(dir: &Path, prefix: &str) -> io::Result<TempFileGuard> {
     Ok(TempFileGuard::new(dir.join(format!(".{prefix}-{pid}-{seq}.tmp"))))
 }
 
-fn pick_unique_scan_name(scans_dir: &Path, now: DateTime<Utc>, ext: &str) -> Result<ScanName, ScannerError> {
+fn pick_unique_scan_names(
+    scans_dir: &Path,
+    now: DateTime<Utc>,
+    ext: &str,
+    count: usize,
+) -> Result<Vec<ScanName>, ScannerError> {
     let base = now.format("scan_%Y%m%d_%H%M%S");
-    for suffix in 0u32..1000 {
+    let mut names = Vec::with_capacity(count);
+    let mut suffix: u32 = if count > 1 { 1 } else { 0 };
+    while names.len() < count {
+        if suffix >= 10_000 {
+            return Err(ScannerError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate unique scan filenames",
+            )));
+        }
         let candidate = if suffix == 0 {
             format!("{base}{ext}")
         } else {
             format!("{base}_{suffix}{ext}")
         };
+        suffix += 1;
         if !scans_dir.join(&candidate).exists() {
-            return Ok(candidate.parse()?);
+            names.push(candidate.parse()?);
         }
     }
-    Err(ScannerError::Io(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "could not allocate a unique scan filename",
-    )))
+    Ok(names)
 }
 
 impl Scanner {
@@ -361,7 +456,7 @@ impl Scanner {
         Self {
             config,
             lock: Arc::new(tokio::sync::Mutex::new(())),
-            preview: Arc::new(tokio::sync::RwLock::new(None)),
+            previews: Arc::new(tokio::sync::RwLock::new(PreviewStore::default())),
             state: Arc::new(Mutex::new(PassState::default())),
             status_tx,
             strip_tx,
@@ -376,7 +471,7 @@ impl Scanner {
         Self {
             config,
             lock: Arc::new(tokio::sync::Mutex::new(())),
-            preview: Arc::new(tokio::sync::RwLock::new(None)),
+            previews: Arc::new(tokio::sync::RwLock::new(PreviewStore::default())),
             state: Arc::new(Mutex::new(PassState::default())),
             status_tx,
             strip_tx,
@@ -459,31 +554,55 @@ impl Scanner {
         Ok(active)
     }
 
-    /// Scans into the archive, writes its thumbnail and updates the in-memory bed preview,
-    /// and returns the name of the scan created.
-    pub async fn scan(&self, settings: &ScanSettings, archive: &Archive) -> Result<ScanName, ScannerError> {
-        let (_active, done) = self.spawn_pass(*settings, PassKind::Scan, Some(archive.clone()))?;
-        let name = done
-            .await
-            .map_err(|_| ScannerError::Driver("scanner task stopped unexpectedly".to_string()))??;
-        Ok(name.expect("a scan pass always produces a ScanName"))
+    /// Scans one or more crops into the archive in a single bounding-box pass, writes
+    /// thumbnails, updates in-memory previews, and returns the names of the scans created.
+    pub async fn scan(
+        &self,
+        settings: &ScanSettings,
+        archive: &Archive,
+    ) -> Result<Vec<ScanName>, ScannerError> {
+        let (_active, done) = self.spawn_pass(settings.clone(), PassKind::Scan, Some(archive.clone()))?;
+        done.await
+            .map_err(|_| ScannerError::Driver("scanner task stopped unexpectedly".to_string()))?
     }
 
-    /// Scans a new bed preview at 200 DPI without keeping a scan in the archive.
+    /// Scans a new bed/crop preview at 200 DPI without keeping a scan in the archive.
     pub async fn preview(&self, settings: &ScanSettings) -> Result<(), ScannerError> {
-        let (_active, done) = self.spawn_pass(*settings, PassKind::Preview, None)?;
+        let (_active, done) = self.spawn_pass(settings.clone(), PassKind::Preview, None)?;
         done.await
             .map_err(|_| ScannerError::Driver("scanner task stopped unexpectedly".to_string()))?
             .map(drop)
     }
 
-    /// The preview the last pass left, kept in memory along with the area it depicts, if one exists.
+    /// Metadata of all stored in-memory previews, ordered oldest-to-newest.
+    pub async fn preview_infos(&self) -> Vec<PreviewInfo> {
+        self.previews
+            .read()
+            .await
+            .entries
+            .iter()
+            .map(PreviewImage::info)
+            .collect()
+    }
+
+    /// Fetches a specific stored preview by its ID.
+    pub async fn preview_by_id(&self, id: u64) -> Option<PreviewImage> {
+        self.previews
+            .read()
+            .await
+            .entries
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+    }
+
+    /// The most recently stored preview kept in memory, if one exists.
     pub async fn preview_image(&self) -> Option<PreviewImage> {
-        self.preview.read().await.clone()
+        self.previews.read().await.entries.last().cloned()
     }
 
     pub async fn clear_preview(&self) {
-        *self.preview.write().await = None;
+        self.previews.write().await.clear();
     }
 
     fn spawn_pass(
@@ -502,7 +621,8 @@ impl Scanner {
             PassKind::Scan => resolution_dpi(settings.resolution),
             PassKind::Preview => resolution_dpi(PREVIEW_RESOLUTION),
         };
-        let (hw_cfg, total_lines) = build_hw_scan_config(&settings, target_dpi);
+        let bounding = settings.crops.bounding_area();
+        let (hw_cfg, total_lines) = build_hw_scan_config(bounding, target_dpi);
         let (pv_w, pv_h) = fit_within_dimensions(hw_cfg.width, total_lines, PREVIEW_MAX_SIDE);
         let cancel = Arc::new(AtomicBool::new(false));
 
@@ -516,8 +636,8 @@ impl Scanner {
             let active = ActivePass {
                 id,
                 kind,
-                area: settings.area,
-                rotation: settings.rotation,
+                area: bounding,
+                crops: settings.crops.clone(),
                 stage: PassStage::Preparing,
                 lines_done: 0,
                 total_lines,
@@ -546,7 +666,7 @@ impl Scanner {
         let usb_timeout = self.config.usb_timeout;
         let scan_timeout = self.config.scan_timeout;
         let open_transport = Arc::clone(&self.open_transport);
-        let preview = Arc::clone(&self.preview);
+        let previews = Arc::clone(&self.previews);
         let state = Arc::clone(&self.state);
         let status_tx = self.status_tx.clone();
         let updater = PassProgressUpdater {
@@ -583,23 +703,33 @@ impl Scanner {
             };
 
             let (reply, outcome) = match result {
-                Ok((maybe_name, preview_jpeg)) => {
-                    *preview.write().await = Some(PreviewImage {
-                        area: settings.area,
-                        jpeg: preview_jpeg,
-                    });
-                    match (maybe_name, archive) {
-                        (Some(name), Some(archive)) => match archive.scan(&name).await {
-                            Ok(scan) => (Ok(Some(name)), PassOutcome::Scanned { scan }),
-                            Err(err) => {
-                                let message = err.to_string();
-                                (
+                Ok(PassOutput {
+                    names,
+                    previews: new_previews,
+                }) => {
+                    previews.write().await.push_batch(new_previews);
+                    match (names.is_empty(), archive) {
+                        (false, Some(archive)) => {
+                            let mut scans = Vec::with_capacity(names.len());
+                            let mut archive_err = None;
+                            for name in &names {
+                                match archive.scan(name).await {
+                                    Ok(scan) => scans.push(scan),
+                                    Err(err) => {
+                                        archive_err = Some(err.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                            match archive_err {
+                                None => (Ok(names), PassOutcome::Scanned { scans }),
+                                Some(message) => (
                                     Err(ScannerError::Driver(message.clone())),
                                     PassOutcome::Failed { message },
-                                )
+                                ),
                             }
-                        },
-                        _ => (Ok(None), PassOutcome::Previewed),
+                        }
+                        _ => (Ok(Vec::new()), PassOutcome::Previewed),
                     }
                 }
                 Err(ScannerError::Cancelled) => {
@@ -665,6 +795,25 @@ fn encode_strip_jpeg(
     })
 }
 
+struct CropScanOutput {
+    img_guard: TempFileGuard,
+    thumb_guard: TempFileGuard,
+    encoder: RotatingScanEncoder,
+    thumb_resizer: StreamingRgbResizer,
+}
+
+struct CropStage {
+    crop: Crop,
+    rect: CropPixelRect,
+    preview_resizer: Option<StreamingRgbResizer>,
+    scan_out: Option<CropScanOutput>,
+}
+
+struct PassOutput {
+    names: Vec<ScanName>,
+    previews: Vec<(ScanArea, Vec<u8>)>,
+}
+
 fn execute_pass_blocking(
     settings: &ScanSettings,
     target_dpi: u32,
@@ -672,17 +821,20 @@ fn execute_pass_blocking(
     usb_timeout: Duration,
     open_transport: &TransportOpener,
     updater: PassProgressUpdater,
-) -> Result<(Option<ScanName>, Vec<u8>), ScannerError> {
+) -> Result<PassOutput, ScannerError> {
     if updater.is_cancelled() {
         return Err(ScannerError::Cancelled);
     }
 
     let now = Utc::now();
-    let (hw_cfg, out_height) = build_hw_scan_config(settings, target_dpi);
+    let bounding = settings.crops.bounding_area();
+    let (hw_cfg, out_height) = build_hw_scan_config(bounding, target_dpi);
     let out_width = hw_cfg.width;
+    let is_single = settings.crops.len() == 1;
+    let bpp = encoded_bytes_per_pixel(settings.mode, settings.depth);
 
     let color = ColorProcessor::new(
-        settings.area.source(),
+        bounding.source(),
         settings.gamma_correction,
         settings.color_correction,
         settings.color_space,
@@ -690,7 +842,8 @@ fn execute_pass_blocking(
     .map_err(ScannerError::Driver)?;
 
     tracing::info!(
-        source = %settings.area.source(),
+        source = %bounding.source(),
+        crops = settings.crops.len(),
         dpi = target_dpi,
         hw_dpi = %format!("{}x{}", hw_cfg.x_dpi, hw_cfg.y_dpi),
         size = %format!("{out_width}x{out_height}"),
@@ -747,55 +900,88 @@ fn execute_pass_blocking(
 
     updater.set_stage(PassStage::Scanning);
 
-    // Prepare staged output files on the same filesystems as their final targets.
-    let mut scan_stage = match &targets {
-        PassTargets::Scan {
-            scans_dir,
-            thumbnails_dir,
-        } => {
-            fs::create_dir_all(scans_dir)?;
-            fs::create_dir_all(thumbnails_dir)?;
-            let img_guard = staging_file(&scans_dir.join(".staging"), "scan")?;
-            let thumb_guard = staging_file(&thumbnails_dir.join(".staging"), "thumb")?;
-            let img_file = File::create(img_guard.path())?;
-            let (out_rot_w, out_rot_h) = rotated_dimensions(out_width, out_height, settings.rotation);
-            let encoder = ScanFileEncoder::new(
-                img_file,
-                settings,
-                out_rot_w,
-                out_rot_h,
-                target_dpi,
-                now,
-                color.output_icc(),
-            )
-            .map_err(ScannerError::Driver)?;
-            let raw_temp_path = scans_dir.join(".staging").join(format!(
-                ".rot-{}-{}.tmp",
-                std::process::id(),
-                TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let bpp = encoded_bytes_per_pixel(settings.mode, settings.depth);
-            let encoder = RotatingScanEncoder::new(
-                encoder,
-                out_width,
-                out_height,
-                bpp,
-                settings.rotation,
-                Some(raw_temp_path),
-            )
-            .map_err(ScannerError::Driver)?;
-            let thumb_resizer = StreamingRgbResizer::fit_within(out_width, out_height, THUMBNAIL_MAX_SIDE);
-            Some((
-                scans_dir.clone(),
-                thumbnails_dir.clone(),
-                img_guard,
-                thumb_guard,
-                encoder,
-                thumb_resizer,
+    let rotated_crop_count = settings
+        .crops
+        .iter()
+        .filter(|c| c.rotation != epson_v600::scanner::Rotation::Deg0)
+        .count()
+        .max(1);
+    let per_crop_rotate_mem = ROTATE_IN_MEMORY_LIMIT / rotated_crop_count;
+
+    if let PassTargets::Scan {
+        scans_dir,
+        thumbnails_dir,
+    } = &targets
+    {
+        fs::create_dir_all(scans_dir)?;
+        fs::create_dir_all(thumbnails_dir)?;
+    }
+
+    // Prepare per-crop pixel slices, staged encoders, thumbnails, and per-crop preview resizers.
+    let mut crop_stages = Vec::with_capacity(settings.crops.len());
+    for &crop in settings.crops.iter() {
+        let rect = crop_pixel_rect(bounding, crop.area, target_dpi, out_width, out_height, is_single);
+        let preview_resizer = if is_single {
+            None
+        } else {
+            Some(StreamingRgbResizer::fit_within(
+                rect.width,
+                rect.height,
+                PREVIEW_MAX_SIDE,
             ))
-        }
-        PassTargets::Preview => None,
-    };
+        };
+        let scan_out = match &targets {
+            PassTargets::Scan {
+                scans_dir,
+                thumbnails_dir,
+            } => {
+                let img_guard = staging_file(&scans_dir.join(".staging"), "scan")?;
+                let thumb_guard = staging_file(&thumbnails_dir.join(".staging"), "thumb")?;
+                let img_file = File::create(img_guard.path())?;
+                let (out_rot_w, out_rot_h) = rotated_dimensions(rect.width, rect.height, crop.rotation);
+                let encoder = ScanFileEncoder::new(
+                    img_file,
+                    settings,
+                    out_rot_w,
+                    out_rot_h,
+                    target_dpi,
+                    now,
+                    color.output_icc(),
+                )
+                .map_err(ScannerError::Driver)?;
+                let raw_temp_path = scans_dir.join(".staging").join(format!(
+                    ".rot-{}-{}.tmp",
+                    std::process::id(),
+                    TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+                ));
+                let encoder = RotatingScanEncoder::with_memory_limit(
+                    encoder,
+                    rect.width,
+                    rect.height,
+                    bpp,
+                    crop.rotation,
+                    Some(raw_temp_path),
+                    per_crop_rotate_mem,
+                )
+                .map_err(ScannerError::Driver)?;
+                let thumb_resizer =
+                    StreamingRgbResizer::fit_within(rect.width, rect.height, THUMBNAIL_MAX_SIDE);
+                Some(CropScanOutput {
+                    img_guard,
+                    thumb_guard,
+                    encoder,
+                    thumb_resizer,
+                })
+            }
+            PassTargets::Preview => None,
+        };
+        crop_stages.push(CropStage {
+            crop,
+            rect,
+            preview_resizer,
+            scan_out,
+        });
+    }
 
     let (pv_w, pv_h) = fit_within_dimensions(out_width, out_height, PREVIEW_MAX_SIDE);
     let mut preview_resizer = StreamingRgbResizer::new(out_width, out_height, pv_w, pv_h);
@@ -845,9 +1031,29 @@ fn execute_pass_blocking(
                 &mut row_rgb8,
             );
             preview_resizer.push_rgb8_row(out_y, &row_rgb8);
-            if let Some((_, _, _, _, encoder, thumb_resizer)) = &mut scan_stage {
-                thumb_resizer.push_rgb8_row(out_y, &row_rgb8);
-                encoder.write_row(&row_bytes).map_err(ScannerError::Driver)?;
+
+            for stage in &mut crop_stages {
+                let r = stage.rect;
+                if out_y < r.y || out_y >= r.y + r.height {
+                    continue;
+                }
+                let local_y = out_y - r.y;
+                let rgb_start = r.x as usize * 3;
+                let rgb_end = (r.x + r.width) as usize * 3;
+                let rgb_slice = &row_rgb8[rgb_start..rgb_end];
+
+                if let Some(crop_pv) = &mut stage.preview_resizer {
+                    crop_pv.push_rgb8_row(local_y, rgb_slice);
+                }
+                if let Some(scan_out) = &mut stage.scan_out {
+                    scan_out.thumb_resizer.push_rgb8_row(local_y, rgb_slice);
+                    let enc_start = r.x as usize * bpp;
+                    let enc_end = (r.x + r.width) as usize * bpp;
+                    scan_out
+                        .encoder
+                        .write_row(&row_bytes[enc_start..enc_end])
+                        .map_err(ScannerError::Driver)?;
+                }
             }
 
             let lines_done = out_y + 1;
@@ -899,47 +1105,45 @@ fn execute_pass_blocking(
     updater.set_lines_done(out_height);
     updater.set_stage(PassStage::Saving);
 
-    // Encode the cropped preview JPEG in memory (without out-of-scope padding).
-    let preview_rgb = preview_resizer.finish_rgb8();
-    let mut preview_jpeg = Vec::new();
-    encode_jpeg_to_writer(
-        &mut preview_jpeg,
-        &preview_rgb,
-        JpegOptions {
-            width: pv_w,
-            height: pv_h,
-            channels: 3,
-            quality: 85,
-            dpi: None,
-            icc_profile: color.output_icc(),
-        },
-    )
-    .map_err(ScannerError::Driver)?;
-
-    // Finish and commit the archive scan + thumbnail if this was a scan pass.
-    if let Some((scans_dir, thumbnails_dir, img_guard, thumb_guard, encoder, thumb_resizer)) = scan_stage {
-        if updater.is_cancelled() {
-            return Err(ScannerError::Cancelled);
-        }
-        let completed = encoder
-            .finish(|| updater.is_cancelled())
-            .map_err(ScannerError::Driver)?;
-        if !completed {
-            return Err(ScannerError::Cancelled);
-        }
-
-        let tw = thumb_resizer.dst_width();
-        let th = thumb_resizer.dst_height();
-        let thumb_rgb = thumb_resizer.finish_rgb8();
-        let (rot_tw, rot_th, rot_thumb_rgb) = rotate_pixels(&thumb_rgb, tw, th, 3, settings.rotation);
-        {
-            let thumb_file = File::create(thumb_guard.path())?;
+    // Encode stored preview JPEGs (one per crop; for a single crop reuse the bounding-box resizer).
+    let mut stored_previews = Vec::with_capacity(crop_stages.len());
+    if is_single {
+        let preview_rgb = preview_resizer.finish_rgb8();
+        let mut preview_jpeg = Vec::new();
+        encode_jpeg_to_writer(
+            &mut preview_jpeg,
+            &preview_rgb,
+            JpegOptions {
+                width: pv_w,
+                height: pv_h,
+                channels: 3,
+                quality: 85,
+                dpi: None,
+                icc_profile: color.output_icc(),
+            },
+        )
+        .map_err(ScannerError::Driver)?;
+        stored_previews.push((crop_stages[0].crop.area, preview_jpeg));
+    } else {
+        drop(preview_resizer);
+        for stage in &mut crop_stages {
+            if updater.is_cancelled() {
+                return Err(ScannerError::Cancelled);
+            }
+            let crop_pv = stage
+                .preview_resizer
+                .take()
+                .expect("multi-crop stage always has a preview resizer");
+            let cw = crop_pv.dst_width();
+            let ch = crop_pv.dst_height();
+            let crop_rgb = crop_pv.finish_rgb8();
+            let mut jpeg = Vec::new();
             encode_jpeg_to_writer(
-                thumb_file,
-                &rot_thumb_rgb,
+                &mut jpeg,
+                &crop_rgb,
                 JpegOptions {
-                    width: rot_tw,
-                    height: rot_th,
+                    width: cw,
+                    height: ch,
                     channels: 3,
                     quality: 85,
                     dpi: None,
@@ -947,28 +1151,88 @@ fn execute_pass_blocking(
                 },
             )
             .map_err(ScannerError::Driver)?;
+            stored_previews.push((stage.crop.area, jpeg));
+        }
+    }
+
+    // Finish and commit all archive scans + thumbnails if this was a scan pass.
+    if let PassTargets::Scan {
+        scans_dir,
+        thumbnails_dir,
+    } = targets
+    {
+        let mut ready_to_commit = Vec::with_capacity(crop_stages.len());
+        for stage in crop_stages {
+            if updater.is_cancelled() {
+                return Err(ScannerError::Cancelled);
+            }
+            let scan_out = stage
+                .scan_out
+                .expect("scan pass always prepares scan output per crop");
+            let completed = scan_out
+                .encoder
+                .finish(|| updater.is_cancelled())
+                .map_err(ScannerError::Driver)?;
+            if !completed {
+                return Err(ScannerError::Cancelled);
+            }
+
+            let tw = scan_out.thumb_resizer.dst_width();
+            let th = scan_out.thumb_resizer.dst_height();
+            let thumb_rgb = scan_out.thumb_resizer.finish_rgb8();
+            let (rot_tw, rot_th, rot_thumb_rgb) = rotate_pixels(&thumb_rgb, tw, th, 3, stage.crop.rotation);
+            {
+                let thumb_file = File::create(scan_out.thumb_guard.path())?;
+                encode_jpeg_to_writer(
+                    thumb_file,
+                    &rot_thumb_rgb,
+                    JpegOptions {
+                        width: rot_tw,
+                        height: rot_th,
+                        channels: 3,
+                        quality: 85,
+                        dpi: None,
+                        icc_profile: color.output_icc(),
+                    },
+                )
+                .map_err(ScannerError::Driver)?;
+            }
+            ready_to_commit.push((scan_out.img_guard, scan_out.thumb_guard));
         }
 
         if updater.is_cancelled() {
             return Err(ScannerError::Cancelled);
         }
 
-        let name = pick_unique_scan_name(&scans_dir, now, format_extension(settings.format))?;
-        thumb_guard.commit(&thumbnails_dir.join(name.as_str()))?;
-        img_guard.commit(&scans_dir.join(name.as_str()))?;
-        tracing::info!(scan = %name, "saved native scan and thumbnail");
-        return Ok((Some(name), preview_jpeg));
+        let names = pick_unique_scan_names(
+            &scans_dir,
+            now,
+            format_extension(settings.format),
+            ready_to_commit.len(),
+        )?;
+        for (name, (img_guard, thumb_guard)) in names.iter().zip(ready_to_commit) {
+            thumb_guard.commit(&thumbnails_dir.join(name.as_str()))?;
+            img_guard.commit(&scans_dir.join(name.as_str()))?;
+            tracing::info!(scan = %name, "saved native scan and thumbnail");
+        }
+        return Ok(PassOutput {
+            names,
+            previews: stored_previews,
+        });
     }
 
-    tracing::info!("updated in-memory bed preview");
-    Ok((None, preview_jpeg))
+    tracing::info!(previews = stored_previews.len(), "updated in-memory previews");
+    Ok(PassOutput {
+        names: Vec::new(),
+        previews: stored_previews,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use epson_v600::scanner::{
-        ColorCorrection, ColorSpace, Depth, Format, GammaCorrection, Mode, Rotation, ScanArea,
+        ColorCorrection, ColorSpace, Crops, Depth, Format, GammaCorrection, Mode, Rotation, ScanArea,
     };
     use v600_harness::types::{ScanScenario, UsbTransport as HarnessUsb};
     use v600_harness::virtual_v600::VirtualV600;
@@ -1016,8 +1280,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = test_archive(&dir);
         let scanner = mock_scanner(true, true);
+        let area = ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 10.0, 8.0);
         let settings = ScanSettings {
-            area: ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 10.0, 8.0),
+            crops: Crops::single(Crop::new(area, Rotation::Deg0)),
             mode: Mode::Color,
             depth: Depth::Bits16,
             resolution: Resolution::Dpi200,
@@ -1025,28 +1290,29 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
-            rotation: Rotation::Deg0,
         };
 
-        let name = scanner.scan(&settings, &archive).await.unwrap();
+        let names = scanner.scan(&settings, &archive).await.unwrap();
+        assert_eq!(names.len(), 1);
+        let name = &names[0];
         assert!(name.as_str().ends_with(".tif"));
 
         let scan_bytes = fs::read(archive.scans_dir().join(name.as_str())).unwrap();
         assert_eq!(&scan_bytes[0..4], b"II\x2a\x00");
         assert!(scan_bytes.windows(2).any(|w| w == 34675u16.to_le_bytes()));
 
-        let thumb_bytes = archive.thumbnail(&name).await.unwrap();
+        let thumb_bytes = archive.thumbnail(name).await.unwrap();
         assert_eq!(&thumb_bytes[0..2], &[0xFF, 0xD8]);
         assert!(thumb_bytes.windows(12).any(|w| w == b"ICC_PROFILE\0"));
 
         let preview = scanner.preview_image().await.unwrap();
-        assert_eq!(preview.area, settings.area);
+        assert_eq!(preview.area, area);
         assert_eq!(&preview.jpeg[0..2], &[0xFF, 0xD8]);
 
         // Staging directories must not appear as scans in the archive.
         let listed = archive.scans().await.unwrap();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].name, name);
+        assert_eq!(listed[0].name, *name);
     }
 
     #[tokio::test]
@@ -1083,7 +1349,10 @@ mod tests {
 
         for (format, mode, depth, color_space, ext) in cases {
             let settings = ScanSettings {
-                area: ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 6.0, 4.0),
+                crops: Crops::single(Crop::new(
+                    ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 6.0, 4.0),
+                    Rotation::Deg0,
+                )),
                 mode,
                 depth,
                 resolution: Resolution::Dpi200,
@@ -1091,9 +1360,10 @@ mod tests {
                 gamma_correction: GammaCorrection::Gamma2_2,
                 color_correction: ColorCorrection::Yes,
                 color_space,
-                rotation: Rotation::Deg0,
             };
-            let name = scanner.scan(&settings, &archive).await.unwrap();
+            let names = scanner.scan(&settings, &archive).await.unwrap();
+            assert_eq!(names.len(), 1);
+            let name = &names[0];
             assert!(name.as_str().ends_with(ext), "expected {ext}, got {name}");
             let data = fs::read(archive.scans_dir().join(name.as_str())).unwrap();
             assert!(!data.is_empty());
@@ -1106,8 +1376,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let archive = test_archive(&dir);
         let scanner = mock_scanner(false, true);
+        let area = ScanArea::clamped(Source::TransparencyUnit, 2.0, 4.0, 12.0, 10.0);
         let settings = ScanSettings {
-            area: ScanArea::clamped(Source::TransparencyUnit, 2.0, 4.0, 12.0, 10.0),
+            crops: Crops::single(Crop::new(area, Rotation::Deg0)),
             mode: Mode::Color,
             depth: Depth::Bits8,
             resolution: Resolution::Dpi400,
@@ -1115,14 +1386,13 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::AdobeRgb1998,
-            rotation: Rotation::Deg0,
         };
 
         scanner.preview(&settings).await.unwrap();
 
         assert!(archive.scans().await.unwrap().is_empty());
         let preview = scanner.preview_image().await.unwrap();
-        assert_eq!(preview.area, settings.area);
+        assert_eq!(preview.area, area);
         assert_eq!(&preview.jpeg[0..2], &[0xFF, 0xD8]);
         assert!(preview.jpeg.windows(12).any(|w| w == b"ICC_PROFILE\0"));
     }
@@ -1133,7 +1403,10 @@ mod tests {
         assert_eq!(scanner.preview_image().await, None);
 
         let settings = ScanSettings {
-            area: ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 10.0, 8.0),
+            crops: Crops::single(Crop::new(
+                ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 10.0, 8.0),
+                Rotation::Deg0,
+            )),
             mode: Mode::Color,
             depth: Depth::Bits8,
             resolution: Resolution::Dpi200,
@@ -1141,7 +1414,6 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
-            rotation: Rotation::Deg0,
         };
         scanner.preview(&settings).await.unwrap();
         assert!(scanner.preview_image().await.is_some());
@@ -1244,8 +1516,9 @@ mod tests {
         let scanner = gated_scanner(Arc::clone(&pause_now), Arc::clone(&paused), Arc::clone(&release));
         let mut strip_rx = scanner.subscribe_strips();
 
+        let area = ScanArea::clamped(Source::Flatbed, 5.0, 10.0, 80.0, 120.0);
         let settings = ScanSettings {
-            area: ScanArea::clamped(Source::Flatbed, 5.0, 10.0, 80.0, 120.0),
+            crops: Crops::single(Crop::new(area, Rotation::Deg0)),
             mode: Mode::Color,
             depth: Depth::Bits8,
             resolution: Resolution::Dpi200,
@@ -1253,12 +1526,11 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
-            rotation: Rotation::Deg0,
         };
 
-        let active = scanner.start_scan(settings, archive.clone()).unwrap();
+        let active = scanner.start_scan(settings.clone(), archive.clone()).unwrap();
         assert_eq!(active.kind, PassKind::Scan);
-        assert_eq!(active.area, settings.area);
+        assert_eq!(active.area, area);
         assert!(active.total_lines > 0);
         assert!(active.preview_width > 0 && active.preview_height > 0);
 
@@ -1316,8 +1588,9 @@ mod tests {
         assert_eq!(last.id, active.id);
         assert_eq!(last.kind, PassKind::Scan);
         match last.outcome {
-            PassOutcome::Scanned { scan } => {
-                assert!(scan.name.as_str().ends_with(".png"));
+            PassOutcome::Scanned { scans } => {
+                assert_eq!(scans.len(), 1);
+                assert!(scans[0].name.as_str().ends_with(".png"));
                 assert_eq!(archive.scans().await.unwrap().len(), 1);
             }
             other => panic!("expected Scanned outcome, got {other:?}"),
@@ -1336,7 +1609,10 @@ mod tests {
         let scanner = gated_scanner(Arc::clone(&pause_now), Arc::clone(&paused), Arc::clone(&release));
 
         let settings = ScanSettings {
-            area: ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 80.0, 120.0),
+            crops: Crops::single(Crop::new(
+                ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 80.0, 120.0),
+                Rotation::Deg0,
+            )),
             mode: Mode::Color,
             depth: Depth::Bits8,
             resolution: Resolution::Dpi200,
@@ -1344,7 +1620,6 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
-            rotation: Rotation::Deg0,
         };
 
         // First run a preview to populate the stored bed preview.
@@ -1355,7 +1630,7 @@ mod tests {
         paused.store(false, Ordering::SeqCst);
         pause_now.store(true, Ordering::SeqCst);
         release.store(false, Ordering::SeqCst);
-        let active = scanner.start_scan(settings, archive.clone()).unwrap();
+        let active = scanner.start_scan(settings.clone(), archive.clone()).unwrap();
 
         wait_for(Duration::from_secs(5), || paused.load(Ordering::SeqCst)).await;
 
@@ -1380,9 +1655,10 @@ mod tests {
         // A subsequent scan works normally after cancellation.
         pause_now.store(false, Ordering::SeqCst);
         release.store(true, Ordering::SeqCst);
-        let name = scanner.scan(&settings, &archive).await.unwrap();
+        let names = scanner.scan(&settings, &archive).await.unwrap();
+        assert_eq!(names.len(), 1);
         assert_eq!(archive.scans().await.unwrap().len(), 1);
-        assert_eq!(archive.scans().await.unwrap()[0].name, name);
+        assert_eq!(archive.scans().await.unwrap()[0].name, names[0]);
     }
 
     #[tokio::test]
@@ -1392,7 +1668,10 @@ mod tests {
         let scanner = mock_scanner(false, true);
         // 12 mm wide × 6 mm tall -> at 200 dpi: 94×47 raw, rotated 90° CW -> 47×94 output.
         let settings = ScanSettings {
-            area: ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 12.0, 6.0),
+            crops: Crops::single(Crop::new(
+                ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 12.0, 6.0),
+                Rotation::Deg90,
+            )),
             mode: Mode::Color,
             depth: Depth::Bits8,
             resolution: Resolution::Dpi200,
@@ -1400,11 +1679,102 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
-            rotation: Rotation::Deg90,
         };
 
-        let name = scanner.scan(&settings, &archive).await.unwrap();
+        let names = scanner.scan(&settings, &archive).await.unwrap();
+        assert_eq!(names.len(), 1);
+        let name = &names[0];
         let ppm = fs::read(archive.scans_dir().join(name.as_str())).unwrap();
+        let dims = ppm_dimensions(&ppm);
+        assert!(
+            dims.1 > dims.0,
+            "90° rotated 12×6mm scan should be taller than wide, got {dims:?}"
+        );
+
+        // Verify the archive thumbnail JPEG was also rotated (height > width).
+        let thumb_bytes = archive.thumbnail(name).await.unwrap();
+        let (tw, th) = jpeg_dimensions(&thumb_bytes).expect("valid thumbnail JPEG");
+        assert!(
+            th > tw,
+            "90° rotated thumbnail should be taller than wide, got {tw}×{th}"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_crop_single_pass_writes_separate_rotated_files_and_layers_previews() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = test_archive(&dir);
+        let scanner = mock_scanner(false, true);
+
+        // 1. First take a larger base preview (simulating full bed).
+        let base_area = ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 40.0, 30.0);
+        let base_settings = ScanSettings {
+            crops: Crops::single(Crop::new(base_area, Rotation::Deg0)),
+            resolution: Resolution::Dpi200,
+            format: Format::Ppm,
+            ..ScanSettings::default()
+        };
+        scanner.preview(&base_settings).await.unwrap();
+        let infos_after_base = scanner.preview_infos().await;
+        assert_eq!(infos_after_base.len(), 1);
+        let base_id = infos_after_base[0].id;
+
+        // 2. Scan two separate crops with different orientations in ONE hardware pass.
+        // Crop 1: 12×6mm rotated 0° (wider than tall).
+        // Crop 2: 12×6mm rotated 90° (taller than wide).
+        let crop1 = Crop::new(
+            ScanArea::clamped(Source::Flatbed, 2.0, 2.0, 12.0, 6.0),
+            Rotation::Deg0,
+        );
+        let crop2 = Crop::new(
+            ScanArea::clamped(Source::Flatbed, 18.0, 10.0, 12.0, 6.0),
+            Rotation::Deg90,
+        );
+        let multi = ScanSettings {
+            crops: Crops::from_vec(vec![crop1, crop2]).unwrap(),
+            mode: Mode::Color,
+            depth: Depth::Bits8,
+            resolution: Resolution::Dpi200,
+            format: Format::Ppm,
+            gamma_correction: GammaCorrection::Gamma2_2,
+            color_correction: ColorCorrection::Yes,
+            color_space: ColorSpace::SrgbIec61966,
+        };
+
+        let names = scanner.scan(&multi, &archive).await.unwrap();
+        assert_eq!(names.len(), 2);
+        assert_ne!(names[0], names[1]);
+        assert!(names[0].as_str().ends_with("_1.ppm"));
+        assert!(names[1].as_str().ends_with("_2.ppm"));
+
+        let (w1, h1) = ppm_dimensions(&fs::read(archive.scans_dir().join(names[0].as_str())).unwrap());
+        let (w2, h2) = ppm_dimensions(&fs::read(archive.scans_dir().join(names[1].as_str())).unwrap());
+        assert!(w1 > h1, "crop 1 (0°) should be wider than tall, got {w1}×{h1}");
+        assert!(h2 > w2, "crop 2 (90°) should be taller than wide, got {w2}×{h2}");
+        assert_eq!((w1, h1), (h2, w2));
+
+        let (tw1, th1) = jpeg_dimensions(&archive.thumbnail(&names[0]).await.unwrap()).unwrap();
+        let (tw2, th2) = jpeg_dimensions(&archive.thumbnail(&names[1]).await.unwrap()).unwrap();
+        assert!(tw1 > th1);
+        assert!(th2 > tw2);
+
+        // Base preview should still be preserved underneath the two new per-crop previews.
+        let infos = scanner.preview_infos().await;
+        assert_eq!(infos.len(), 3);
+        assert_eq!(infos[0].id, base_id);
+        assert_eq!(infos[0].area, base_area);
+        assert_eq!(infos[1].area, crop1.area);
+        assert_eq!(infos[2].area, crop2.area);
+
+        // A new preview covering base_area should replace all 3 older previews.
+        scanner.preview(&base_settings).await.unwrap();
+        let infos_replaced = scanner.preview_infos().await;
+        assert_eq!(infos_replaced.len(), 1);
+        assert_eq!(infos_replaced[0].area, base_area);
+        assert_ne!(infos_replaced[0].id, base_id);
+    }
+
+    fn ppm_dimensions(ppm: &[u8]) -> (u32, u32) {
         let header_end = ppm
             .iter()
             .enumerate()
@@ -1420,18 +1790,7 @@ mod tests {
             .split_whitespace()
             .map(|s| s.parse().unwrap())
             .collect();
-        assert!(
-            dims[1] > dims[0],
-            "90° rotated 12×6mm scan should be taller than wide, got {dims:?}"
-        );
-
-        // Verify the archive thumbnail JPEG was also rotated (height > width).
-        let thumb_bytes = archive.thumbnail(&name).await.unwrap();
-        let (tw, th) = jpeg_dimensions(&thumb_bytes).expect("valid thumbnail JPEG");
-        assert!(
-            th > tw,
-            "90° rotated thumbnail should be taller than wide, got {tw}×{th}"
-        );
+        (dims[0], dims[1])
     }
 
     fn jpeg_dimensions(bytes: &[u8]) -> Option<(u16, u16)> {

@@ -35,7 +35,7 @@ pub const PREVIEW_MAX_SIDE: u32 = 1600;
 pub const THUMBNAIL_MAX_SIDE: u32 = 128;
 
 /// Uncompressed scan buffers larger than this spill to a temporary staging file during rotation.
-const ROTATE_IN_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
+pub const ROTATE_IN_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
 
 /// Target memory budget per band pass when rotating from a disk-backed staging file.
 const ROTATE_DISK_BAND_BYTES: usize = 32 * 1024 * 1024;
@@ -191,7 +191,7 @@ impl RotatingScanEncoder {
         )
     }
 
-    fn with_memory_limit(
+    pub fn with_memory_limit(
         encoder: ScanFileEncoder,
         src_w: u32,
         src_h: u32,
@@ -1343,7 +1343,6 @@ mod tests {
                 mode: Mode::Color,
                 depth: Depth::Bits8,
                 format: Format::Ppm,
-                rotation,
                 ..ScanSettings::default()
             };
 
