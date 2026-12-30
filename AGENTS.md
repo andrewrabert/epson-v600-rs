@@ -10,7 +10,6 @@ the UI it serves. A Rust and egui rewrite of scanservjs-epsonv600 (Vue UI, axum 
   embedded directly into `epson-v600-server` during `cargo build`; run `just web-setup` once to
   install `trunk` and the `wasm32-unknown-unknown` target (set `EPSON_V600_WEB_UI_DIR` to embed a
   prebuilt directory instead).
-- `config.example.toml`: complete example config. Any change to the config format MUST update it.
 - Never run anything on the `epson-v600` host unless asked to.
 
 ## Layout
@@ -40,7 +39,7 @@ the UI it serves. A Rust and egui rewrite of scanservjs-epsonv600 (Vue UI, axum 
 | Scan area | `ScanArea` | carries its source and always lies on that source's bed |
 | Scan settings | `ScanSettings` | everything a scan is made with |
 | Pass | `Scanner::scan`, `Scanner::preview` | one run of the scanner |
-| Preview | JPEG | the picture of the flatbed's glass the last pass left; one at a time |
+| Preview | JPEG | the picture of the flatbed's glass the last pass left (kept in memory, 200 DPI); one at a time |
 | Scan | `Scan`, named by `ScanName` | a file in the archive |
 | Archive | `Archive` | the scans and their thumbnails |
 | Appliance | `Appliance` | the scanner and its server, as the UI sees them |

@@ -16,7 +16,6 @@ use epson_v600::scan::{ScanName, ScanNameError};
 use epson_v600::scanner::{Resolution, ScanSettings, Source};
 use esint_v600::driver::{ColorMode, GammaConfig, ScanConfig, ScanSource, V600Driver};
 use esint_v600::usb::UsbTransport;
-use serde::Deserialize;
 
 use crate::EMBEDDED_FIRMWARE;
 use crate::archive::Archive;
@@ -27,26 +26,23 @@ use crate::imaging::{
 };
 use crate::usbfs::{UsbfsTransport, select_device};
 
+/// Fixed resolution used for bed preview passes.
+const PREVIEW_RESOLUTION: Resolution = Resolution::Dpi200;
+
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 type TransportOpener =
     Arc<dyn Fn(Duration, Arc<AtomicBool>) -> Result<Box<dyn UsbTransport>, String> + Send + Sync>;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct ScannerConfig {
     /// Optional USB device selector (`BUS:ADDR` or `/dev/bus/usb/BBB/DDD`).
     /// When omitted, the first connected Epson V600 (`04b8:013a`) is used.
     pub device: Option<String>,
-    /// Optional path to an external `esfwA1.bin` firmware file.
-    /// When omitted, the embedded firmware is used.
-    pub firmware: Option<PathBuf>,
+    /// Per-transfer USB bulk timeout.
+    pub usb_timeout: Duration,
     /// The longest a pass of the scanner may take.
-    pub timeout_secs: u64,
-    /// The resolution a preview is scanned at, whatever the settings ask for.
-    pub preview_resolution: Resolution,
-    /// Where the last preview of the bed is kept.
-    pub preview: PathBuf,
+    pub scan_timeout: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -61,14 +57,12 @@ pub enum ScannerError {
     Io(#[from] io::Error),
     #[error("scanner produced an unusable scan name: {0}")]
     Named(#[from] ScanNameError),
-    #[error("preview: {0}")]
-    Preview(io::Error),
 }
 
 pub struct Scanner {
     config: ScannerConfig,
-    firmware: Arc<[u8]>,
     lock: Arc<tokio::sync::Mutex<()>>,
+    preview: tokio::sync::RwLock<Option<Vec<u8>>>,
     open_transport: TransportOpener,
 }
 
@@ -207,37 +201,33 @@ fn pick_unique_scan_name(scans_dir: &Path, now: DateTime<Utc>, ext: &str) -> Res
 }
 
 impl Scanner {
-    /// Builds a scanner backed by Linux `usbdevfs` and the embedded (or configured) firmware.
-    pub fn new(config: ScannerConfig) -> Result<Self, io::Error> {
-        let firmware: Arc<[u8]> = match &config.firmware {
-            Some(path) => Arc::from(fs::read(path)?),
-            None => Arc::from(EMBEDDED_FIRMWARE),
-        };
+    /// Builds a scanner backed by Linux `usbdevfs` and the embedded firmware.
+    pub fn new(config: ScannerConfig) -> Self {
         let device = config.device.clone();
         let open_transport: TransportOpener = Arc::new(move |usb_timeout, cancel| {
             let dev = select_device(device.as_deref())?;
             let transport = UsbfsTransport::open_device(&dev, usb_timeout, Some(cancel))?;
             Ok(Box::new(transport) as Box<dyn UsbTransport>)
         });
-        Ok(Self {
+        Self {
             config,
-            firmware,
             lock: Arc::new(tokio::sync::Mutex::new(())),
+            preview: tokio::sync::RwLock::new(None),
             open_transport,
-        })
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn with_transport(config: ScannerConfig, open_transport: TransportOpener) -> Self {
         Self {
             config,
-            firmware: Arc::from(EMBEDDED_FIRMWARE),
             lock: Arc::new(tokio::sync::Mutex::new(())),
+            preview: tokio::sync::RwLock::new(None),
             open_transport,
         }
     }
 
-    /// Scans into the archive, writes its thumbnail and updates the bed preview,
+    /// Scans into the archive, writes its thumbnail and updates the in-memory bed preview,
     /// and returns the name of the scan created.
     pub async fn scan(&self, settings: &ScanSettings, archive: &Archive) -> Result<ScanName, ScannerError> {
         let targets = PassTargets::Scan {
@@ -248,25 +238,18 @@ impl Scanner {
         Ok(name.expect("a scan pass always produces a ScanName"))
     }
 
-    /// Scans a new preview of the bed at `preview_resolution` without keeping a scan in the archive.
+    /// Scans a new bed preview at 200 DPI without keeping a scan in the archive.
     pub async fn preview(&self, settings: &ScanSettings) -> Result<(), ScannerError> {
         self.run_pass(*settings, PassTargets::Preview).await.map(drop)
     }
 
-    /// The preview the last pass left, a JPEG, if one is kept.
-    pub async fn preview_image(&self) -> Result<Option<Vec<u8>>, ScannerError> {
-        match tokio::fs::read(&self.config.preview).await {
-            Ok(image) => Ok(Some(image)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(ScannerError::Preview(error)),
-        }
+    /// The preview the last pass left, a JPEG kept in memory, if one exists.
+    pub async fn preview_image(&self) -> Option<Vec<u8>> {
+        self.preview.read().await.clone()
     }
 
-    pub async fn clear_preview(&self) -> Result<(), ScannerError> {
-        match tokio::fs::remove_file(&self.config.preview).await {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(ScannerError::Preview(error)),
-            _ => Ok(()),
-        }
+    pub async fn clear_preview(&self) {
+        *self.preview.write().await = None;
     }
 
     async fn run_pass(
@@ -282,11 +265,10 @@ impl Scanner {
 
         let target_dpi = match targets {
             PassTargets::Scan { .. } => resolution_dpi(settings.resolution),
-            PassTargets::Preview => resolution_dpi(self.config.preview_resolution),
+            PassTargets::Preview => resolution_dpi(PREVIEW_RESOLUTION),
         };
-        let timeout = Duration::from_secs(self.config.timeout_secs);
-        let preview_path = self.config.preview.clone();
-        let firmware = Arc::clone(&self.firmware);
+        let usb_timeout = self.config.usb_timeout;
+        let scan_timeout = self.config.scan_timeout;
         let open_transport = Arc::clone(&self.open_transport);
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
@@ -297,21 +279,24 @@ impl Scanner {
                 &settings,
                 target_dpi,
                 targets,
-                &preview_path,
-                &firmware,
+                usb_timeout,
                 &open_transport,
                 cancel_worker,
             )
         });
 
-        match tokio::time::timeout(timeout, handle).await {
-            Ok(Ok(result)) => result,
+        match tokio::time::timeout(scan_timeout, handle).await {
+            Ok(Ok(Ok((name, preview_jpeg)))) => {
+                *self.preview.write().await = Some(preview_jpeg);
+                Ok(name)
+            }
+            Ok(Ok(Err(err))) => Err(err),
             Ok(Err(join_err)) => Err(ScannerError::Driver(format!(
                 "scanner worker panicked: {join_err}"
             ))),
             Err(_) => {
                 cancel.store(true, Ordering::Relaxed);
-                Err(ScannerError::TimedOut(timeout))
+                Err(ScannerError::TimedOut(scan_timeout))
             }
         }
     }
@@ -321,11 +306,10 @@ fn execute_pass_blocking(
     settings: &ScanSettings,
     target_dpi: u32,
     targets: PassTargets,
-    preview_path: &Path,
-    firmware: &[u8],
+    usb_timeout: Duration,
     open_transport: &TransportOpener,
     cancel: Arc<AtomicBool>,
-) -> Result<Option<ScanName>, ScannerError> {
+) -> Result<(Option<ScanName>, Vec<u8>), ScannerError> {
     let now = Utc::now();
     let (hw_cfg, out_height) = build_hw_scan_config(settings, target_dpi);
     let out_width = hw_cfg.width;
@@ -352,16 +336,11 @@ fn execute_pass_blocking(
         "starting native V600 scan"
     );
 
-    // Individual USB bulk transfers may block up to ~30s during homing/calibration.
-    let transport =
-        open_transport(Duration::from_secs(60), Arc::clone(&cancel)).map_err(ScannerError::Driver)?;
-    let mut driver = V600Driver::open(transport, firmware).map_err(ScannerError::Driver)?;
+    let transport = open_transport(usb_timeout, Arc::clone(&cancel)).map_err(ScannerError::Driver)?;
+    let mut driver = V600Driver::open(transport, EMBEDDED_FIRMWARE).map_err(ScannerError::Driver)?;
     let mut session = driver.start_scan(&hw_cfg).map_err(ScannerError::Driver)?;
 
     // Prepare staged output files on the same filesystems as their final targets.
-    let preview_dir = preview_path.parent().unwrap_or_else(|| Path::new("."));
-    let preview_stage = staging_file(preview_dir, "preview")?;
-
     let mut scan_stage = match &targets {
         PassTargets::Scan {
             scans_dir,
@@ -438,28 +417,23 @@ fn execute_pass_blocking(
     drop(session);
     drop(driver);
 
-    // Encode and commit the preview JPEG.
+    // Encode the bed preview JPEG in memory.
     let preview_rgb = preview_resizer.finish_rgb8();
     let preview_canvas = embed_on_preview_canvas(pv_x, pv_y, pv_w, pv_h, &preview_rgb);
-    {
-        let preview_file = File::create(preview_stage.path())?;
-        encode_jpeg_to_writer(
-            preview_file,
-            &preview_canvas,
-            JpegOptions {
-                width: PREVIEW_WIDTH,
-                height: PREVIEW_HEIGHT,
-                channels: 3,
-                quality: 85,
-                dpi: None,
-                icc_profile: color.output_icc(),
-            },
-        )
-        .map_err(ScannerError::Driver)?;
-    }
-    preview_stage
-        .commit(preview_path)
-        .map_err(ScannerError::Preview)?;
+    let mut preview_jpeg = Vec::new();
+    encode_jpeg_to_writer(
+        &mut preview_jpeg,
+        &preview_canvas,
+        JpegOptions {
+            width: PREVIEW_WIDTH,
+            height: PREVIEW_HEIGHT,
+            channels: 3,
+            quality: 85,
+            dpi: None,
+            icc_profile: color.output_icc(),
+        },
+    )
+    .map_err(ScannerError::Driver)?;
 
     // Finish and commit the archive scan + thumbnail if this was a scan pass.
     if let Some((scans_dir, thumbnails_dir, img_guard, thumb_guard, encoder, thumb_resizer)) = scan_stage {
@@ -489,11 +463,11 @@ fn execute_pass_blocking(
         thumb_guard.commit(&thumbnails_dir.join(name.as_str()))?;
         img_guard.commit(&scans_dir.join(name.as_str()))?;
         tracing::info!(scan = %name, "saved native scan and thumbnail");
-        return Ok(Some(name));
+        return Ok((Some(name), preview_jpeg));
     }
 
-    tracing::info!("updated bed preview");
-    Ok(None)
+    tracing::info!("updated in-memory bed preview");
+    Ok((None, preview_jpeg))
 }
 
 #[cfg(test)]
@@ -514,16 +488,14 @@ mod tests {
         }
     }
 
-    fn mock_scanner(dir: &tempfile::TempDir, cold_boot: bool, tpu: bool) -> Scanner {
+    fn mock_scanner(cold_boot: bool, tpu: bool) -> Scanner {
         unsafe {
             std::env::set_var("ESINT_NO_SLEEP", "1");
         }
         let config = ScannerConfig {
             device: None,
-            firmware: None,
-            timeout_secs: 30,
-            preview_resolution: Resolution::Dpi200,
-            preview: dir.path().join("preview/preview.jpg"),
+            usb_timeout: Duration::from_secs(30),
+            scan_timeout: Duration::from_secs(30),
         };
         let opener: TransportOpener = Arc::new(move |_timeout, _cancel| {
             let mut sc = ScanScenario::default_fbf("server_test", 200, 64, 64);
@@ -540,19 +512,14 @@ mod tests {
         let thumbnails = dir.path().join("thumbnails");
         fs::create_dir_all(&scans).unwrap();
         fs::create_dir_all(&thumbnails).unwrap();
-        toml::from_str(&format!(
-            "scans = {:?}\nthumbnails = {:?}",
-            scans.display().to_string(),
-            thumbnails.display().to_string()
-        ))
-        .unwrap()
+        Archive::new(scans, thumbnails)
     }
 
     #[tokio::test]
     async fn native_flatbed_scan_with_icc_writes_archive_thumbnail_and_preview() {
         let dir = tempfile::tempdir().unwrap();
         let archive = test_archive(&dir);
-        let scanner = mock_scanner(&dir, true, true);
+        let scanner = mock_scanner(true, true);
         let settings = ScanSettings {
             area: ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 10.0, 8.0),
             mode: Mode::Color,
@@ -575,7 +542,7 @@ mod tests {
         assert_eq!(&thumb_bytes[0..2], &[0xFF, 0xD8]);
         assert!(thumb_bytes.windows(12).any(|w| w == b"ICC_PROFILE\0"));
 
-        let preview_bytes = scanner.preview_image().await.unwrap().unwrap();
+        let preview_bytes = scanner.preview_image().await.unwrap();
         assert_eq!(&preview_bytes[0..2], &[0xFF, 0xD8]);
 
         // Staging directories must not appear as scans in the archive.
@@ -588,7 +555,7 @@ mod tests {
     async fn native_scan_supports_png_jpeg_jxl_ppm_and_binary() {
         let dir = tempfile::tempdir().unwrap();
         let archive = test_archive(&dir);
-        let scanner = mock_scanner(&dir, false, true);
+        let scanner = mock_scanner(false, true);
 
         let cases = [
             (
@@ -639,7 +606,7 @@ mod tests {
     async fn tpu_preview_at_200dpi_resamples_from_240dpi_and_keeps_no_scan() {
         let dir = tempfile::tempdir().unwrap();
         let archive = test_archive(&dir);
-        let scanner = mock_scanner(&dir, false, true);
+        let scanner = mock_scanner(false, true);
         let settings = ScanSettings {
             area: ScanArea::clamped(Source::TransparencyUnit, 2.0, 4.0, 12.0, 10.0),
             mode: Mode::Color,
@@ -654,26 +621,31 @@ mod tests {
         scanner.preview(&settings).await.unwrap();
 
         assert!(archive.scans().await.unwrap().is_empty());
-        let preview = scanner.preview_image().await.unwrap().unwrap();
+        let preview = scanner.preview_image().await.unwrap();
         assert_eq!(&preview[0..2], &[0xFF, 0xD8]);
         assert!(preview.windows(12).any(|w| w == b"ICC_PROFILE\0"));
     }
 
     #[tokio::test]
-    async fn preview_is_kept_until_cleared() {
-        let dir = tempfile::tempdir().unwrap();
-        let scanner = mock_scanner(&dir, false, true);
-        assert_eq!(scanner.preview_image().await.unwrap(), None);
+    async fn preview_is_kept_in_memory_until_cleared() {
+        let scanner = mock_scanner(false, true);
+        assert_eq!(scanner.preview_image().await, None);
 
-        fs::create_dir_all(scanner.config.preview.parent().unwrap()).unwrap();
-        fs::write(&scanner.config.preview, b"jpeg").unwrap();
-        assert_eq!(
-            scanner.preview_image().await.unwrap().as_deref(),
-            Some(&b"jpeg"[..])
-        );
+        let settings = ScanSettings {
+            area: ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 10.0, 8.0),
+            mode: Mode::Color,
+            depth: Depth::Bits8,
+            resolution: Resolution::Dpi200,
+            format: Format::Tiff,
+            gamma_correction: GammaCorrection::Gamma2_2,
+            color_correction: ColorCorrection::Yes,
+            color_space: ColorSpace::SrgbIec61966,
+        };
+        scanner.preview(&settings).await.unwrap();
+        assert!(scanner.preview_image().await.is_some());
 
-        scanner.clear_preview().await.unwrap();
-        scanner.clear_preview().await.unwrap();
-        assert_eq!(scanner.preview_image().await.unwrap(), None);
+        scanner.clear_preview().await;
+        scanner.clear_preview().await;
+        assert_eq!(scanner.preview_image().await, None);
     }
 }

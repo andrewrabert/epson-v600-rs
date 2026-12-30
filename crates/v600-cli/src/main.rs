@@ -6,6 +6,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -14,9 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use epson_v600_server::EMBEDDED_FIRMWARE;
 use epson_v600_server::image::{ImageFormat, ImageSpec, StreamingImageWriter};
 use epson_v600_server::usbfs::{UsbfsTransport, discover_v600_devices, select_device};
+use epson_v600_server::{EMBEDDED_FIRMWARE, LogLevel, ServerOptions};
 use esint_v600::driver::{
     ColorMode, FBF_MAX_HEIGHT_IN, FBF_MAX_WIDTH_IN, FbfLamp, GammaConfig, LampCommand, LampPower,
     ManualExposure, ScanConfig, ScanSource, TPU_MAX_HEIGHT_IN, TPU_MAX_WIDTH_IN, V600Driver,
@@ -41,10 +42,6 @@ struct Cli {
     #[arg(long, global = true, default_value_t = 60)]
     timeout: u64,
 
-    /// Override embedded esfwA1.bin with an external firmware file
-    #[arg(long, global = true)]
-    firmware: Option<PathBuf>,
-
     /// Enable timestamped USB command tracing on stderr
     #[arg(long, global = true)]
     debug: bool,
@@ -53,13 +50,54 @@ struct Cli {
     command: Command,
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum LogLevelArg {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl From<LogLevelArg> for LogLevel {
+    fn from(value: LogLevelArg) -> Self {
+        match value {
+            LogLevelArg::Error => Self::ERROR,
+            LogLevelArg::Warn => Self::WARN,
+            LogLevelArg::Info => Self::INFO,
+            LogLevelArg::Debug => Self::DEBUG,
+            LogLevelArg::Trace => Self::TRACE,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Run the appliance HTTP server (serves the API and embedded web UI)
     Server {
-        /// Path to the config file
-        #[arg(short, long, default_value = "/etc/epson-v600/config.toml")]
-        config: PathBuf,
+        /// Address to bind the HTTP server to
+        #[arg(long, default_value = "::")]
+        host: IpAddr,
+
+        /// TCP port to listen on
+        #[arg(long, default_value_t = 80)]
+        port: u16,
+
+        /// Directory where scans are stored
+        #[arg(long, default_value = "epson-v600-rs/scans")]
+        scans: PathBuf,
+
+        /// Directory where scan JPEG thumbnails are stored
+        #[arg(long, default_value = "epson-v600-rs/thumbnails")]
+        thumbnails: PathBuf,
+
+        /// Maximum duration of a single scan or preview pass in seconds
+        #[arg(long, default_value_t = 600)]
+        scan_timeout: u64,
+
+        /// Server log verbosity
+        #[arg(long, value_enum, default_value_t = LogLevelArg::Info)]
+        log_level: LogLevelArg,
     },
 
     /// Run the native desktop UI window
@@ -449,7 +487,7 @@ enum MotorTarget {
 enum FirmwareAction {
     /// Check whether scanner is in ROM bootloader or running SRAM firmware
     Status,
-    /// Upload firmware (embedded esfwA1.bin or --firmware)
+    /// Upload embedded esfwA1.bin firmware
     Upload {
         /// Upload even if firmware is already active
         #[arg(long)]
@@ -725,18 +763,10 @@ fn parse_hex_bytes_exact(s: &str, expected: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn load_firmware_bytes(override_path: Option<&PathBuf>) -> Result<Vec<u8>, String> {
-    match override_path {
-        Some(p) => fs::read(p).map_err(|e| format!("failed to read firmware '{}': {}", p.display(), e)),
-        None => Ok(EMBEDDED_FIRMWARE.to_vec()),
-    }
-}
-
 fn open_driver(cli: &Cli, cancel: Arc<AtomicBool>) -> Result<V600Driver, String> {
     let dev = select_device(cli.device.as_deref())?;
     let transport = UsbfsTransport::open_device(&dev, Duration::from_secs(cli.timeout), Some(cancel))?;
-    let fw = load_firmware_bytes(cli.firmware.as_ref())?;
-    V600Driver::open(Box::new(transport), &fw)
+    V600Driver::open(Box::new(transport), EMBEDDED_FIRMWARE)
 }
 
 fn open_driver_raw(cli: &Cli, cancel: Arc<AtomicBool>) -> Result<V600Driver, String> {
@@ -1580,8 +1610,7 @@ fn cmd_reset(cli: &Cli, usb_reset: bool, cancel: Arc<AtomicBool>) -> Result<(), 
         println!("Issued USB port reset on {} ({}).", dev.bus_addr(), dev.dev_path);
         return Ok(());
     }
-    let fw = load_firmware_bytes(cli.firmware.as_ref())?;
-    let mut drv = V600Driver::open(Box::new(transport), &fw)?;
+    let mut drv = V600Driver::open(Box::new(transport), EMBEDDED_FIRMWARE)?;
     drv.reset()?;
     println!("Scanner hardware/firmware reset complete (1B 40).");
     Ok(())
@@ -1599,7 +1628,7 @@ fn cmd_firmware(cli: &Cli, action: &FirmwareAction, cancel: Arc<AtomicBool>) -> 
             );
         }
         FirmwareAction::Status => {
-            let fw = load_firmware_bytes(cli.firmware.as_ref())?;
+            let fw = EMBEDDED_FIRMWARE;
             let payload_sum = if fw.len() > 0x101 {
                 let len = (fw.len() - 0x100).min(0x10001);
                 fw[0x100..0x100 + len - 1]
@@ -1632,13 +1661,13 @@ fn cmd_firmware(cli: &Cli, action: &FirmwareAction, cancel: Arc<AtomicBool>) -> 
             }
         }
         FirmwareAction::Upload { force } => {
-            let fw = load_firmware_bytes(cli.firmware.as_ref())?;
+            let fw = EMBEDDED_FIRMWARE;
             let mut drv = open_driver_raw(cli, cancel)?;
             if *force {
-                drv.usb.upload_firmware_bytes(&fw)?;
+                drv.usb.upload_firmware_bytes(fw)?;
                 println!("Force-uploaded firmware ({} bytes) and started MCU.", fw.len());
             } else {
-                let uploaded = drv.usb.ensure_firmware_loaded_bytes(&fw)?;
+                let uploaded = drv.usb.ensure_firmware_loaded_bytes(fw)?;
                 if uploaded {
                     println!("Uploaded firmware ({} bytes) and started MCU.", fw.len());
                 } else {
@@ -2154,8 +2183,25 @@ fn run() -> Result<ExitCode, String> {
     }
 
     match &cli.command {
-        Command::Server { config } => {
-            epson_v600_server::run(config.clone()).map_err(|e| e.to_string())?;
+        Command::Server {
+            host,
+            port,
+            scans,
+            thumbnails,
+            scan_timeout,
+            log_level,
+        } => {
+            epson_v600_server::run(ServerOptions {
+                host: *host,
+                port: *port,
+                scans: scans.clone(),
+                thumbnails: thumbnails.clone(),
+                device: cli.device.clone(),
+                usb_timeout: Duration::from_secs(cli.timeout),
+                scan_timeout: Duration::from_secs(*scan_timeout),
+                log_level: (*log_level).into(),
+            })
+            .map_err(|e| e.to_string())?;
             return Ok(ExitCode::SUCCESS);
         }
         Command::Ui { appliance } => {

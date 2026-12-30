@@ -225,3 +225,17 @@ Eliminate the external `scanservjs-epsonv600-scanimage` Python/`scanimage`/`pyvi
 
 ### Verification
 - `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just test`, `just machete`, and `just build`: **PASS**.
+
+
+---
+
+## 2026-12-30 — Flags-Only Server, Embedded-Only Firmware, In-Memory 200 DPI Preview
+
+### What Was Done
+- Removed the TOML config file (`config.example.toml`, `toml`, and `serde_with` from `crates/server`) in favor of CLI flags on `epson-v600-rs server` (`--host`, `--port`, `--scans`, `--thumbnails`, `--scan-timeout`, `--log-level`, plus global `--device`, `--timeout`, `--debug`).
+- Eliminated external firmware overrides (`--firmware` CLI flag and `ScannerConfig::firmware`); the binary always uses the embedded `esfwA1.bin`.
+- Replaced on-disk preview storage with an in-memory `tokio::sync::RwLock<Option<Vec<u8>>>` inside `Scanner`, encoding the bed preview JPEG directly into a `Vec<u8>`.
+- Fixed preview passes to `Resolution::Dpi200` (non-configurable).
+
+### Verification
+- `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just test`, `just machete`, and `just build`: **PASS**.

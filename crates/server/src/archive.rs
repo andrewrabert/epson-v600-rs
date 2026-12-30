@@ -4,10 +4,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use epson_v600::scan::{Scan, ScanName};
-use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct Archive {
     scans: PathBuf,
     thumbnails: PathBuf,
@@ -34,6 +32,10 @@ impl ArchiveError {
 }
 
 impl Archive {
+    pub fn new(scans: PathBuf, thumbnails: PathBuf) -> Self {
+        Self { scans, thumbnails }
+    }
+
     pub fn scans_dir(&self) -> &Path {
         &self.scans
     }

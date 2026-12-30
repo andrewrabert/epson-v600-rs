@@ -4,7 +4,7 @@ set default-list := true
 build:
     cargo build
 
-# Run the server, e.g. `just server --config config.example.toml`
+# Run the server, e.g. `just server --port 8080`
 [positional-arguments]
 server *args:
     cargo run -p v600-cli -- server "$@"

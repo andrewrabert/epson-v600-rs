@@ -141,11 +141,11 @@ async fn thumbnail(
 }
 
 /// Answers with the preview of the bed, or with no content when none is kept.
-async fn preview_image(State(appliance): State<Arc<Appliance>>) -> Result<Response, ApiError> {
-    Ok(match appliance.scanner.preview_image().await? {
+async fn preview_image(State(appliance): State<Arc<Appliance>>) -> Response {
+    match appliance.scanner.preview_image().await {
         Some(jpeg) => ([(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
-    })
+    }
 }
 
 async fn preview(
@@ -156,9 +156,9 @@ async fn preview(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn clear_preview(State(appliance): State<Arc<Appliance>>) -> Result<StatusCode, ApiError> {
-    appliance.scanner.clear_preview().await?;
-    Ok(StatusCode::NO_CONTENT)
+async fn clear_preview(State(appliance): State<Arc<Appliance>>) -> StatusCode {
+    appliance.scanner.clear_preview().await;
+    StatusCode::NO_CONTENT
 }
 
 #[cfg(test)]
