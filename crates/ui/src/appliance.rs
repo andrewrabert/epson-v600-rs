@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use eframe::egui;
 use epson_v600::scan::{Scan, ScanName};
 use epson_v600::scanner::{
-    ActivePass, PreviewInfo, PreviewStrip, ScanArea, ScanSettings, ScannerStatus, Source,
+    ActivePass, PreviewInfo, PreviewStrip, ResetRequest, ScanArea, ScanSettings, ScannerStatus, Source,
 };
 use ewebsock::{WsEvent, WsMessage, WsReceiver, WsSender};
 
@@ -54,6 +54,9 @@ pub enum Reply {
     /// One fetched stored preview JPEG.
     PreviewImage(Preview),
     PreviewCleared,
+    ScannerReset {
+        usb: bool,
+    },
     Renamed(Scan),
     Removed(ScanName),
     Failed(ApplianceError),
@@ -253,6 +256,14 @@ impl Appliance {
     pub fn clear_preview(&mut self) {
         let request = ehttp::Request::delete(&format!("{}/api/v1/preview", self.origin));
         self.ask(Ok(request), |_| Ok(Reply::PreviewCleared));
+    }
+
+    pub fn reset_scanner(&mut self, usb: bool) {
+        let request = ehttp::Request::post_json(
+            format!("{}/api/v1/scanner/reset", self.origin),
+            &ResetRequest { usb },
+        );
+        self.ask(request, move |_| Ok(Reply::ScannerReset { usb }));
     }
 
     pub fn rename(&mut self, name: &ScanName, new_name: &ScanName) {

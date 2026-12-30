@@ -50,6 +50,8 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 type TransportOpener =
     Arc<dyn Fn(Duration, Arc<AtomicBool>) -> Result<Box<dyn UsbTransport>, String> + Send + Sync>;
 
+type UsbPortResetter = Arc<dyn Fn(Duration) -> Result<(), String> + Send + Sync>;
+
 type PassCompletion = tokio::sync::oneshot::Receiver<Result<Vec<ScanName>, ScannerError>>;
 
 #[derive(Debug, Clone)]
@@ -259,6 +261,7 @@ pub struct Scanner {
     status_tx: tokio::sync::watch::Sender<ScannerStatus>,
     strip_tx: tokio::sync::broadcast::Sender<Arc<PreviewStrip>>,
     open_transport: TransportOpener,
+    usb_port_reset: UsbPortResetter,
 }
 
 /// Removes a staged temporary file on drop unless committed.
@@ -451,6 +454,15 @@ impl Scanner {
             let transport = UsbfsTransport::open_device(&dev, usb_timeout, Some(cancel))?;
             Ok(Box::new(transport) as Box<dyn UsbTransport>)
         });
+        let reset_device = config.device.clone();
+        let usb_port_reset: UsbPortResetter = Arc::new(move |usb_timeout| {
+            let dev = select_device(reset_device.as_deref())?;
+            let transport = UsbfsTransport::open_device(&dev, usb_timeout, None)?;
+            transport.usb_port_reset()?;
+            drop(transport);
+            std::thread::sleep(Duration::from_secs(1));
+            Ok(())
+        });
         let (status_tx, _) = tokio::sync::watch::channel(ScannerStatus::default());
         let (strip_tx, _) = tokio::sync::broadcast::channel(STRIP_BROADCAST_CAPACITY);
         Self {
@@ -461,6 +473,7 @@ impl Scanner {
             status_tx,
             strip_tx,
             open_transport,
+            usb_port_reset,
         }
     }
 
@@ -476,6 +489,7 @@ impl Scanner {
             status_tx,
             strip_tx,
             open_transport,
+            usb_port_reset: Arc::new(|_| Ok(())),
         }
     }
 
@@ -603,6 +617,43 @@ impl Scanner {
 
     pub async fn clear_preview(&self) {
         self.previews.write().await.clear();
+    }
+
+    /// Resets the scanner: optionally issues a kernel USB port reset (`USBDEVFS_RESET`)
+    /// followed by a soft firmware reset (`1B 40`). Fails with [`ScannerError::Busy`]
+    /// if a scan or preview pass is currently running.
+    pub async fn reset(&self, usb: bool) -> Result<(), ScannerError> {
+        let guard = self
+            .lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ScannerError::Busy)?;
+        let usb_timeout = self.config.usb_timeout.min(Duration::from_secs(15));
+        let open_transport = Arc::clone(&self.open_transport);
+        let usb_port_reset = Arc::clone(&self.usb_port_reset);
+
+        let timeout = Duration::from_secs(30);
+        let handle = tokio::task::spawn_blocking(move || -> Result<(), ScannerError> {
+            let _guard = guard;
+            if usb {
+                tracing::info!("issuing USB port reset before soft firmware reset");
+                usb_port_reset(usb_timeout).map_err(ScannerError::Driver)?;
+            }
+            let transport = open_transport(usb_timeout, Arc::new(AtomicBool::new(false)))
+                .map_err(ScannerError::Driver)?;
+            let mut driver = V600Driver::open(transport, EMBEDDED_FIRMWARE).map_err(ScannerError::Driver)?;
+            driver.reset().map_err(ScannerError::Driver)?;
+            tracing::info!(usb, "scanner reset complete");
+            Ok(())
+        });
+
+        match tokio::time::timeout(timeout, handle).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(join_err)) => Err(ScannerError::Driver(format!(
+                "scanner reset worker panicked: {join_err}"
+            ))),
+            Err(_) => Err(ScannerError::TimedOut(timeout)),
+        }
     }
 
     fn spawn_pass(
@@ -1783,6 +1834,27 @@ mod tests {
         assert_eq!(infos_replaced.len(), 1);
         assert_eq!(infos_replaced[0].area, base_area);
         assert_ne!(infos_replaced[0].id, base_id);
+    }
+
+    #[tokio::test]
+    async fn reset_issues_soft_and_usb_reset_and_rejects_when_busy() {
+        let scanner = mock_scanner(false, true);
+        scanner.reset(false).await.unwrap();
+        scanner.reset(true).await.unwrap();
+
+        let pause_now = Arc::new(AtomicBool::new(true));
+        let paused = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let _guard = ReleaseOnDrop(Arc::clone(&release));
+        let busy_scanner = gated_scanner(Arc::clone(&pause_now), Arc::clone(&paused), Arc::clone(&release));
+        let settings = ScanSettings::default();
+        let _active = busy_scanner.start_preview(settings).unwrap();
+        wait_for(Duration::from_secs(5), || paused.load(Ordering::SeqCst)).await;
+
+        assert!(matches!(busy_scanner.reset(false).await, Err(ScannerError::Busy)));
+        busy_scanner.cancel();
+        release.store(true, Ordering::SeqCst);
+        wait_for(Duration::from_secs(5), || busy_scanner.status().active.is_none()).await;
     }
 
     fn ppm_dimensions(ppm: &[u8]) -> (u32, u32) {

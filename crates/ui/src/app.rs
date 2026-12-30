@@ -226,6 +226,13 @@ impl eframe::App for App {
                     self.scan_page.clear_previews();
                     "Deleted preview".to_owned()
                 }
+                Reply::ScannerReset { usb } => {
+                    if usb {
+                        "USB and scanner reset complete".to_owned()
+                    } else {
+                        "Scanner reset complete".to_owned()
+                    }
+                }
                 Reply::Renamed(scan) => {
                     self.appliance.list_scans();
                     format!("Renamed to {}", scan.name)
@@ -366,6 +373,27 @@ impl eframe::App for App {
                     &mut self.preferences.show_scans_after_scan,
                     "Show files after scan completes",
                 );
+                ui.separator();
+                ui.strong("Scanner");
+                let busy = self.active_pass.is_some();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Reset scanner"))
+                        .on_hover_text("Send a soft firmware reset (1B 40) to the scanner")
+                        .clicked()
+                    {
+                        self.appliance.reset_scanner(false);
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("USB reset + soft reset"))
+                        .on_hover_text(
+                            "Issue a USB port reset followed by a soft firmware reset (1B 40) to recover a wedged scanner",
+                        )
+                        .clicked()
+                    {
+                        self.appliance.reset_scanner(true);
+                    }
+                });
                 ui.separator();
                 ui.label(format!("{} {}", epson_v600::APP_NAME, epson_v600::APP_VERSION));
             }

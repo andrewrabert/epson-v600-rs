@@ -7,10 +7,10 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as Named, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use epson_v600::scan::{Scan, ScanName};
-use epson_v600::scanner::{ActivePass, ScanSettings};
+use epson_v600::scanner::{ActivePass, ResetRequest, ScanSettings};
 use tokio_util::io::ReaderStream;
 use tower_http::trace::TraceLayer;
 
@@ -77,6 +77,7 @@ pub fn router(appliance: Arc<Appliance>) -> Router {
         .route("/api/v1/previews/{id}", get(preview_by_id))
         .route("/api/v1/pass", get(pass_status).delete(cancel_pass))
         .route("/api/v1/pass/ws", get(pass_ws))
+        .route("/api/v1/scanner/reset", post(reset_scanner))
         .layer(TraceLayer::new_for_http())
         .with_state(appliance)
 }
@@ -197,6 +198,14 @@ async fn preview(
 async fn clear_preview(State(appliance): State<Arc<Appliance>>) -> StatusCode {
     appliance.scanner.clear_preview().await;
     StatusCode::NO_CONTENT
+}
+
+async fn reset_scanner(
+    State(appliance): State<Arc<Appliance>>,
+    Json(req): Json<ResetRequest>,
+) -> Result<StatusCode, ApiError> {
+    appliance.scanner.reset(req.usb).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn pass_status(State(appliance): State<Arc<Appliance>>) -> Response {
@@ -409,7 +418,12 @@ mod tests {
         let by_id = preview_by_id(State(Arc::clone(&appliance)), Named(infos[0].id)).await;
         assert_eq!(by_id.status(), StatusCode::OK);
         assert_eq!(by_id.headers()[header::CONTENT_TYPE], "image/jpeg");
-        let missing = preview_by_id(State(appliance), Named(9999)).await;
+        let missing = preview_by_id(State(Arc::clone(&appliance)), Named(9999)).await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let reset_resp = reset_scanner(State(appliance), Json(ResetRequest { usb: true }))
+            .await
+            .unwrap();
+        assert_eq!(reset_resp, StatusCode::NO_CONTENT);
     }
 }

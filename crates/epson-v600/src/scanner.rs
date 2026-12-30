@@ -851,6 +851,15 @@ pub struct PreviewInfo {
     pub area: ScanArea,
 }
 
+/// How to reset the scanner hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetRequest {
+    /// Also issue a kernel USB port reset (`USBDEVFS_RESET`) before the firmware `1B 40` reset.
+    #[serde(default)]
+    pub usb: bool,
+}
+
 /// Whether a pass produces a saved scan or only updates the bed preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -770,19 +770,29 @@ impl V600Usb {
                 data.len()
             );
         }
-        self.send_1e(0x84, true)?;
+        let ctx = |e: String| {
+            format!(
+                "{e} [1E 84 type=0x{mem_type:02X} addr=0x{addr:08X} len={}]",
+                data.len()
+            )
+        };
+        self.send_1e(0x84, true).map_err(ctx)?;
         let a = addr.to_le_bytes();
         let l = (data.len() as u32).to_le_bytes();
-        self.write_all(&[mem_type, a[0], a[1], a[2], a[3], l[0], l[1], l[2]])?;
+        self.write_all(&[mem_type, a[0], a[1], a[2], a[3], l[0], l[1], l[2]])
+            .map_err(ctx)?;
         let mut off = 0;
         while off < data.len() {
             let take = (data.len() - off).min(SRAM_WRITE_CHUNK);
-            self.write_all(&data[off..off + take])?;
+            self.write_all(&data[off..off + take]).map_err(ctx)?;
             off += take;
         }
-        let st = self.read_u8()?;
+        let st = self.read_u8().map_err(ctx)?;
         if st == 0x15 {
-            return Err(format!("1E 84 type={} addr=0x{:08X} NAK", mem_type, addr));
+            return Err(format!(
+                "1E 84 type=0x{mem_type:02X} addr=0x{addr:08X} len={} NAK",
+                data.len()
+            ));
         }
         Ok(())
     }
