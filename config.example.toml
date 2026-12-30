@@ -1,0 +1,19 @@
+[server]
+host = "::"
+port = 80
+# The built web UI: the output of `just web-build`.
+ui_dir = "/usr/share/webapps/epson-v600"
+
+[archive]
+scans = "/data/scans"
+thumbnails = "/data/thumbnails"
+
+[scanimage]
+command = "/usr/bin/scanservjs-epsonv600-scanimage"
+timeout_secs = 600
+preview_resolution = "200"
+# Where the command leaves its preview of the bed.
+preview = "/tmp/scanservjs-epsonv600/preview/preview.jpg"
+
+[log]
+level = "info"
