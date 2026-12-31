@@ -7,8 +7,10 @@ use eframe::egui::{
     self, Align2, Color32, ColorImage, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2, pos2, vec2,
 };
+use epson_v600::hardware::HardwareCapabilities;
 use epson_v600::scanner::{
-    ActivePass, Crop, Crops, PassStage, PreviewInfo, PreviewStrip, Rotation, ScanArea, ScanSettings, Source,
+    ActivePass, AdvancedScanOptions, Crop, Crops, ExposureSnapshot, FbfLampMode, HwGammaMode, LampPowerPct,
+    PassStage, PreviewInfo, PreviewStrip, Resolution, Rotation, ScanArea, ScanSettings, Source, TpuMode,
 };
 use strum::VariantArray;
 
@@ -416,9 +418,79 @@ fn next_crop_area(source: Source, template: ScanArea, existing: &[Crop]) -> Scan
     ScanArea::clamped(source, fallback_left, fallback_top, w, h)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum AreaUnit {
+    #[default]
+    Mm,
+    In,
+    Px,
+}
+
+impl AreaUnit {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mm => "mm",
+            Self::In => "in",
+            Self::Px => "px",
+        }
+    }
+
+    fn display_from_mm(self, mm: f64, dpi: u32) -> f64 {
+        match self {
+            Self::Mm => mm,
+            Self::In => mm / 25.4,
+            Self::Px => (mm / 25.4) * f64::from(dpi),
+        }
+    }
+
+    fn to_mm(self, val: f64, dpi: u32) -> f64 {
+        match self {
+            Self::Mm => val,
+            Self::In => val * 25.4,
+            Self::Px => (val / f64::from(dpi.max(1))) * 25.4,
+        }
+    }
+
+    fn drag_speed(self) -> f64 {
+        match self {
+            Self::Mm => 0.1,
+            Self::In => 0.01,
+            Self::Px => 1.0,
+        }
+    }
+
+    fn max_decimals(self) -> usize {
+        match self {
+            Self::Mm | Self::In => 2,
+            Self::Px => 0,
+        }
+    }
+}
+
+fn resolution_u32(res: Resolution) -> u32 {
+    match res {
+        Resolution::Dpi200 => 200,
+        Resolution::Dpi400 => 400,
+        Resolution::Dpi800 => 800,
+        Resolution::Dpi1600 => 1600,
+        Resolution::Dpi3200 => 3200,
+        Resolution::Dpi6400 => 6400,
+    }
+}
+
+const FILM_AND_PHOTO_PRESETS: &[(&str, f64, f64)] = &[
+    ("35mm Frame (24×36 mm)", 24.0, 36.0),
+    ("35mm Landscape (36×24 mm)", 36.0, 24.0),
+    ("120 Film 6×6 (60×60 mm)", 60.0, 60.0),
+    ("4×6 Photo (101.6×152.4 mm)", 101.6, 152.4),
+    ("5×7 Photo (127.0×177.8 mm)", 127.0, 177.8),
+];
+
 pub struct ScanPage {
     pub settings: ScanSettings,
     selected_crop: usize,
+    /// Display/input unit for scan area coordinates (always stored internally as mm).
+    area_unit: AreaUnit,
     /// Stored previews layered oldest-to-newest (painted in order on the full bed).
     previews: Vec<StoredPreview>,
     /// Single GPU texture patched incrementally via `set_partial` as preview strips arrive.
@@ -435,6 +507,7 @@ impl ScanPage {
         Self {
             settings,
             selected_crop: 0,
+            area_unit: AreaUnit::Mm,
             previews: Vec::new(),
             live_preview: None,
             view: ViewTransform::default(),
@@ -668,13 +741,24 @@ impl ScanPage {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, appliance: &mut Appliance, active_pass: Option<&ActivePass>) {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        appliance: &mut Appliance,
+        active_pass: Option<&ActivePass>,
+        last_exposure: Option<&ExposureSnapshot>,
+        capabilities: Option<&HardwareCapabilities>,
+    ) {
         self.clamped_selected_index();
         egui::Panel::left("scan settings")
             .resizable(false)
             .show(ui, |ui| {
-                ui.add_space(8.0);
-                self.settings_ui(ui, appliance, active_pass);
+                egui::ScrollArea::vertical()
+                    .id_salt("scan settings scroll")
+                    .show(ui, |ui| {
+                        ui.add_space(8.0);
+                        self.settings_ui(ui, appliance, active_pass, last_exposure, capabilities);
+                    });
             });
         egui::CentralPanel::default().show(ui, |ui| {
             let zoom_action = self.toolbar_ui(ui, active_pass);
@@ -690,6 +774,8 @@ impl ScanPage {
         ui: &mut egui::Ui,
         appliance: &mut Appliance,
         active_pass: Option<&ActivePass>,
+        last_exposure: Option<&ExposureSnapshot>,
+        capabilities: Option<&HardwareCapabilities>,
     ) {
         let busy = active_pass.is_some();
         let mut reset_crops = false;
@@ -801,24 +887,56 @@ impl ScanPage {
             }
 
             ui.add_space(6.0);
+            let x_dpi = self
+                .settings
+                .advanced
+                .custom_x_dpi
+                .unwrap_or_else(|| resolution_u32(self.settings.resolution));
+            let y_dpi = self
+                .settings
+                .advanced
+                .custom_y_dpi
+                .unwrap_or_else(|| resolution_u32(self.settings.resolution));
+            let unit = self.area_unit;
             let area_heading = if self.settings.crops.len() > 1 {
-                format!("Crop #{} (mm)", selected_idx + 1)
+                format!("Crop #{} ({})", selected_idx + 1, unit.label())
             } else {
-                "Scan Area (mm)".to_owned()
+                format!("Scan Area ({})", unit.label())
             };
             ui.label(area_heading);
+            let (mut disp_left, mut disp_top, mut disp_width, mut disp_height) = (
+                unit.display_from_mm(left, x_dpi),
+                unit.display_from_mm(top, y_dpi),
+                unit.display_from_mm(width, x_dpi),
+                unit.display_from_mm(height, y_dpi),
+            );
+            let before_disp = (disp_left, disp_top, disp_width, disp_height);
             egui::Grid::new("scan area").num_columns(4).show(ui, |ui| {
-                for (name, side) in [("Top", &mut top), ("Left", &mut left)] {
+                for (name, side) in [("Top", &mut disp_top), ("Left", &mut disp_left)] {
                     ui.label(name);
-                    ui.add(egui::DragValue::new(side).speed(0.1).max_decimals(2));
+                    ui.add(
+                        egui::DragValue::new(side)
+                            .speed(unit.drag_speed())
+                            .max_decimals(unit.max_decimals()),
+                    );
                 }
                 ui.end_row();
-                for (name, side) in [("Width", &mut width), ("Height", &mut height)] {
+                for (name, side) in [("Width", &mut disp_width), ("Height", &mut disp_height)] {
                     ui.label(name);
-                    ui.add(egui::DragValue::new(side).speed(0.1).max_decimals(2));
+                    ui.add(
+                        egui::DragValue::new(side)
+                            .speed(unit.drag_speed())
+                            .max_decimals(unit.max_decimals()),
+                    );
                 }
                 ui.end_row();
             });
+            if (disp_left, disp_top, disp_width, disp_height) != before_disp {
+                left = unit.to_mm(disp_left, x_dpi);
+                top = unit.to_mm(disp_top, y_dpi);
+                width = unit.to_mm(disp_width, x_dpi);
+                height = unit.to_mm(disp_height, y_dpi);
+            }
             egui::Grid::new("crop rotation").num_columns(2).show(ui, |ui| {
                 option_ui(ui, "Rotation", &mut crop_rotation);
             });
@@ -852,6 +970,21 @@ impl ScanPage {
                             let _ = self.settings.crops.set_area(selected_idx, clamped);
                         }
                     }
+                    let bed = source.bed();
+                    let fitting_film: Vec<_> = FILM_AND_PHOTO_PRESETS
+                        .iter()
+                        .copied()
+                        .filter(|&(_, w, h)| w <= bed.width && h <= bed.height)
+                        .collect();
+                    if !fitting_film.is_empty() {
+                        ui.separator();
+                        for (name, w, h) in fitting_film {
+                            if ui.button(name).clicked() {
+                                let clamped = ScanArea::clamped(source, left, top, w, h);
+                                let _ = self.settings.crops.set_area(selected_idx, clamped);
+                            }
+                        }
+                    }
                 });
                 if !selected.area.is_whole()
                     && ui
@@ -862,6 +995,9 @@ impl ScanPage {
                     focus_area = Some(selected.area);
                 }
             });
+
+            ui.add_space(6.0);
+            self.advanced_settings_ui(ui, source, last_exposure, capabilities);
         });
 
         if add_crop {
@@ -907,6 +1043,257 @@ impl ScanPage {
                 appliance.scan(&self.settings);
             }
         });
+    }
+
+    fn advanced_settings_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        source: Source,
+        last_exposure: Option<&ExposureSnapshot>,
+        capabilities: Option<&HardwareCapabilities>,
+    ) {
+        let is_customized = !self.settings.advanced.is_default() || self.area_unit != AreaUnit::Mm;
+        let header_title = if is_customized {
+            "Advanced (active)"
+        } else {
+            "Advanced"
+        };
+        egui::CollapsingHeader::new(header_title)
+            .id_salt("scan advanced options")
+            .default_open(false)
+            .show(ui, |ui| {
+                if is_customized
+                    && ui
+                        .small_button("Reset advanced defaults")
+                        .on_hover_text("Restore all advanced scan options to default values")
+                        .clicked()
+                {
+                    self.settings.advanced = AdvancedScanOptions::default();
+                    self.area_unit = AreaUnit::Mm;
+                }
+
+                let adv = &mut self.settings.advanced;
+
+                // Area unit
+                ui.horizontal(|ui| {
+                    ui.label("Area Unit");
+                    for u in [AreaUnit::Mm, AreaUnit::In, AreaUnit::Px] {
+                        ui.selectable_value(&mut self.area_unit, u, u.label());
+                    }
+                });
+
+                egui::Grid::new("advanced options grid").num_columns(2).show(ui, |ui| {
+                    // TPU Optical / Film Mode
+                    ui.add_enabled_ui(source == Source::TransparencyUnit, |ui| {
+                        ui.label("TPU Mode");
+                    });
+                    ui.add_enabled_ui(source == Source::TransparencyUnit, |ui| {
+                        egui::ComboBox::from_id_salt("adv tpu mode")
+                            .selected_text(adv.tpu_mode.to_string())
+                            .show_ui(ui, |ui| {
+                                for &m in TpuMode::VARIANTS {
+                                    ui.selectable_value(&mut adv.tpu_mode, m, m.to_string());
+                                }
+                            });
+                    })
+                    .response
+                    .on_disabled_hover_text("Select Source = Transparency Unit to choose film / IR modes");
+                    ui.end_row();
+
+                    // Color Dropout
+                    option_ui(ui, "Dropout", &mut adv.dropout_channel);
+
+                    // Binary threshold
+                    ui.label("Threshold");
+                    ui.add(egui::Slider::new(&mut adv.binary_threshold, 0..=255))
+                        .on_hover_text("1-bit binarization threshold used in Binary mode");
+                    ui.end_row();
+
+                    // Flatbed lamp & power
+                    ui.add_enabled_ui(source == Source::Flatbed, |ui| {
+                        ui.label("FBF Lamp");
+                    });
+                    ui.add_enabled_ui(source == Source::Flatbed, |ui| {
+                        egui::ComboBox::from_id_salt("adv fbf lamp")
+                            .selected_text(adv.fbf_lamp.to_string())
+                            .show_ui(ui, |ui| {
+                                for &l in FbfLampMode::VARIANTS {
+                                    ui.selectable_value(&mut adv.fbf_lamp, l, l.to_string());
+                                }
+                            });
+                    });
+                    ui.end_row();
+
+                    ui.add_enabled_ui(source == Source::Flatbed, |ui| {
+                        ui.label("Lamp Power");
+                    });
+                    ui.add_enabled_ui(source == Source::Flatbed, |ui| {
+                        egui::ComboBox::from_id_salt("adv lamp power")
+                            .selected_text(adv.lamp_power.to_string())
+                            .show_ui(ui, |ui| {
+                                for &p in LampPowerPct::VARIANTS {
+                                    ui.selectable_value(&mut adv.lamp_power, p, p.to_string());
+                                }
+                            });
+                    });
+                    ui.end_row();
+
+                    // Hardware Gamma
+                    option_ui(ui, "HW Gamma", &mut adv.hw_gamma);
+                    if adv.hw_gamma == HwGammaMode::Custom {
+                        ui.label("LUT Gamma");
+                        ui.add(
+                            egui::DragValue::new(&mut adv.hw_gamma_value)
+                                .range(0.1..=5.0)
+                                .speed(0.05)
+                                .max_decimals(2),
+                        );
+                        ui.end_row();
+                    }
+
+                    // Warmup timeout
+                    ui.label("Warm-up (s)");
+                    ui.add(egui::DragValue::new(&mut adv.warmup_timeout_secs).range(1..=600));
+                    ui.end_row();
+                });
+
+                // Custom X/Y DPI
+                let mut use_custom_dpi = adv.custom_x_dpi.is_some() || adv.custom_y_dpi.is_some();
+                if ui
+                    .checkbox(&mut use_custom_dpi, "Custom X / Y DPI")
+                    .on_hover_text("Override Resolution with independent horizontal and vertical DPIs")
+                    .changed()
+                {
+                    if use_custom_dpi {
+                        let base = resolution_u32(self.settings.resolution);
+                        adv.custom_x_dpi = Some(base);
+                        adv.custom_y_dpi = Some(base);
+                    } else {
+                        adv.custom_x_dpi = None;
+                        adv.custom_y_dpi = None;
+                    }
+                }
+                if use_custom_dpi {
+                    let base = resolution_u32(self.settings.resolution);
+                    let mut x = adv.custom_x_dpi.unwrap_or(base);
+                    let mut y = adv.custom_y_dpi.unwrap_or(base);
+                    let (hw_x_list, hw_y_list) = native_dpis_for(source, adv.tpu_mode, adv.high_speed, capabilities);
+                    ui.horizontal(|ui| {
+                        ui.label("X");
+                        ui.add(egui::DragValue::new(&mut x).range(50..=12800).speed(10));
+                        if !hw_x_list.is_empty() {
+                            ui.menu_button("▾", |ui| {
+                                for d in hw_x_list {
+                                    if ui.button(d.to_string()).clicked() {
+                                        x = d;
+                                    }
+                                }
+                            });
+                        }
+                        ui.label("Y");
+                        ui.add(egui::DragValue::new(&mut y).range(50..=12800).speed(10));
+                        if !hw_y_list.is_empty() {
+                            ui.menu_button("▾", |ui| {
+                                for d in hw_y_list {
+                                    if ui.button(d.to_string()).clicked() {
+                                        y = d;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    adv.custom_x_dpi = Some(x);
+                    adv.custom_y_dpi = Some(y);
+                }
+
+                ui.checkbox(&mut adv.high_speed, "High-speed timing tables")
+                    .on_hover_text("Select faster FBF line periods and unlock 533 dpi FBF / 960, 4000, 5600, 8000 dpi TPU Y");
+                ui.checkbox(&mut adv.fast_mode, "Fast preview preset (1E 68 / 1E 48)")
+                    .on_hover_text("Hardware preset mode: requires Flatbed, Dual lamp, full-width 200 or 400 dpi");
+                ui.checkbox(&mut adv.disable_shading, "Disable shading correction")
+                    .on_hover_text("Capture raw CCD pixels without dark/white hardware shading compensation");
+                ui.checkbox(&mut adv.raw_output, "Output raw pixel bytes (.raw)")
+                    .on_hover_text("Write unframed raw pixel bytes instead of Format container");
+
+                ui.separator();
+                ui.strong("Manual Exposure / AFE Lock");
+                if let Some(ex) = last_exposure {
+                    let pwm = if source == Source::TransparencyUnit {
+                        ex.tpu_lamp_pwm_us
+                    } else {
+                        ex.lamp1_pwm_us.max(ex.lamp2_pwm_us)
+                    };
+                    ui.small(format!(
+                        "Last pass: off={:?} gain={:?} pwm={}µs sh={:?}µs",
+                        ex.afe_offsets, ex.afe_gains, pwm, ex.shutters_us
+                    ));
+                    if ui
+                        .small_button("Lock from last pass")
+                        .on_hover_text("Copy last pass's calibrated AFE offsets, gains, lamp PWM, and shutters and skip auto-calibration")
+                        .clicked()
+                    {
+                        adv.exposure.skip_calibration = true;
+                        adv.exposure.afe_offsets = Some(ex.afe_offsets);
+                        adv.exposure.afe_gains = Some(ex.afe_gains);
+                        adv.exposure.lamp_pwm_us = Some(pwm);
+                        adv.exposure.shutters_us = Some(ex.shutters_us);
+                    }
+                }
+
+                ui.checkbox(&mut adv.exposure.skip_calibration, "Skip auto-calibration")
+                    .on_hover_text("Skip AFE / shutter calibration loop and reuse active or manual values");
+
+                // AFE offsets
+                let mut has_off = adv.exposure.afe_offsets.is_some();
+                if ui.checkbox(&mut has_off, "AFE Offsets (R, G, B)").changed() {
+                    adv.exposure.afe_offsets = has_off.then_some([150, 150, 150]);
+                }
+                if let Some(off) = &mut adv.exposure.afe_offsets {
+                    ui.horizontal(|ui| {
+                        for (lbl, val) in ["R", "G", "B"].into_iter().zip(off.iter_mut()) {
+                            ui.label(lbl);
+                            ui.add(egui::DragValue::new(val).range(0..=511));
+                        }
+                    });
+                }
+
+                // AFE gains
+                let mut has_gain = adv.exposure.afe_gains.is_some();
+                if ui.checkbox(&mut has_gain, "AFE Gains 0..63 (R, G, B)").changed() {
+                    adv.exposure.afe_gains = has_gain.then_some([30, 30, 30]);
+                }
+                if let Some(gain) = &mut adv.exposure.afe_gains {
+                    ui.horizontal(|ui| {
+                        for (lbl, val) in ["R", "G", "B"].into_iter().zip(gain.iter_mut()) {
+                            ui.label(lbl);
+                            ui.add(egui::DragValue::new(val).range(0..=63));
+                        }
+                    });
+                }
+
+                // Lamp PWM
+                let mut has_pwm = adv.exposure.lamp_pwm_us.is_some();
+                if ui.checkbox(&mut has_pwm, "Lamp PWM (µs)").changed() {
+                    adv.exposure.lamp_pwm_us = has_pwm.then_some(1000);
+                }
+                if let Some(pwm) = &mut adv.exposure.lamp_pwm_us {
+                    ui.add(egui::DragValue::new(pwm).range(0..=1_000_000).speed(10));
+                }
+
+                // Electronic shutters
+                let mut has_shutter = adv.exposure.shutters_us.is_some();
+                if ui.checkbox(&mut has_shutter, "Shutters µs (R, G, B)").changed() {
+                    adv.exposure.shutters_us = has_shutter.then_some([0, 0, 0]);
+                }
+                if let Some(sh) = &mut adv.exposure.shutters_us {
+                    ui.horizontal(|ui| {
+                        for (lbl, val) in ["R", "G", "B"].into_iter().zip(sh.iter_mut()) {
+                            ui.label(lbl);
+                            ui.add(egui::DragValue::new(val).range(0..=1_000_000).speed(10));
+                        }
+                    });
+                }
+            });
     }
 
     fn toolbar_ui(&mut self, ui: &mut egui::Ui, active_pass: Option<&ActivePass>) -> Option<ZoomAction> {
@@ -1632,6 +2019,33 @@ fn option_ui<T: VariantArray + Display + PartialEq + Copy>(ui: &mut egui::Ui, na
             }
         });
     ui.end_row();
+}
+
+fn native_dpis_for(
+    source: Source,
+    tpu_mode: TpuMode,
+    high_speed: bool,
+    capabilities: Option<&HardwareCapabilities>,
+) -> (Vec<u32>, Vec<u32>) {
+    if let Some(caps) = capabilities {
+        let src = match source {
+            Source::Flatbed => &caps.flatbed,
+            Source::TransparencyUnit => match tpu_mode {
+                TpuMode::Ir | TpuMode::IrMode6 => &caps.tpu_ir,
+                _ => &caps.tpu_visible,
+            },
+        };
+        if high_speed && !matches!(tpu_mode, TpuMode::Ir | TpuMode::IrMode6) {
+            (src.high_speed_x_dpis.clone(), src.high_speed_y_dpis.clone())
+        } else {
+            (src.x_dpis.clone(), src.y_dpis.clone())
+        }
+    } else {
+        (
+            vec![200, 300, 400, 600, 800, 1200, 1600, 2400, 3200, 4800, 6400],
+            vec![200, 300, 400, 600, 800, 1200, 1600, 2400, 3200, 4800, 6400],
+        )
+    }
 }
 
 #[cfg(test)]

@@ -1,10 +1,14 @@
 //! The window: its pages, what the appliance has answered, and what is remembered between visits.
 
 use eframe::egui::{self, Align2, Color32, Sense};
-use epson_v600::scanner::{ActivePass, PassKind, PassOutcome, PassStage, ScanSettings, ScannerStatus};
+use epson_v600::hardware::HardwareCommand;
+use epson_v600::scanner::{
+    ActivePass, ExposureSnapshot, PassKind, PassOutcome, PassStage, ScanSettings, ScannerStatus,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::appliance::{Appliance, Reply};
+use crate::hardware_page::HardwarePage;
 use crate::scan_page::ScanPage;
 use crate::scans_page::ScansPage;
 
@@ -13,9 +17,11 @@ pub struct App {
     page: Page,
     scan_page: ScanPage,
     scans_page: ScansPage,
+    hardware_page: HardwarePage,
     preferences: Preferences,
     notices: Vec<Notice>,
     active_pass: Option<ActivePass>,
+    last_exposure: Option<ExposureSnapshot>,
     status_initialized: bool,
     last_handled_pass_id: Option<u64>,
     cancel_requested_for: Option<u64>,
@@ -25,6 +31,7 @@ pub struct App {
 enum Page {
     Scan,
     Scans,
+    Hardware,
     Settings,
 }
 
@@ -71,14 +78,17 @@ impl App {
             });
         let mut appliance = Appliance::at(origin, cc.egui_ctx.clone());
         appliance.list_previews();
+        appliance.hardware_background(HardwareCommand::Capabilities);
         Self {
             appliance,
             page: Page::Scan,
             scan_page: ScanPage::new(remembered.settings),
             scans_page: ScansPage::default(),
+            hardware_page: HardwarePage::default(),
             preferences: remembered.preferences,
             notices: Vec::new(),
             active_pass: None,
+            last_exposure: None,
             status_initialized: false,
             last_handled_pass_id: None,
             cancel_requested_for: None,
@@ -136,50 +146,53 @@ impl App {
             }
         }
 
-        if let Some(finished) = status.last
-            && self.last_handled_pass_id.is_none_or(|seen| finished.id > seen)
-        {
-            self.last_handled_pass_id = Some(finished.id);
-            match finished.outcome {
-                PassOutcome::Scanned { scans } => {
-                    // A scan leaves updated previews behind as well.
-                    self.appliance.list_previews();
-                    if self.preferences.show_scans_after_scan {
-                        self.page = Page::Scans;
-                        self.appliance.list_scans();
-                    } else if self.page == Page::Scans {
-                        self.appliance.list_scans();
+        if let Some(finished) = status.last {
+            if let Some(ex) = finished.exposure {
+                self.last_exposure = Some(ex);
+            }
+            if self.last_handled_pass_id.is_none_or(|seen| finished.id > seen) {
+                self.last_handled_pass_id = Some(finished.id);
+                match finished.outcome {
+                    PassOutcome::Scanned { scans } => {
+                        // A scan leaves updated previews behind as well.
+                        self.appliance.list_previews();
+                        if self.preferences.show_scans_after_scan {
+                            self.page = Page::Scans;
+                            self.appliance.list_scans();
+                        } else if self.page == Page::Scans {
+                            self.appliance.list_scans();
+                        }
+                        let text = match scans.as_slice() {
+                            [single] => format!("Scanned {}", single.name),
+                            many => format!("Scanned {} files", many.len()),
+                        };
+                        self.notices.push(Notice {
+                            text,
+                            kind: NoticeKind::Done,
+                            until: now + 3.0,
+                        });
                     }
-                    let text = match scans.as_slice() {
-                        [single] => format!("Scanned {}", single.name),
-                        many => format!("Scanned {} files", many.len()),
-                    };
-                    self.notices.push(Notice {
-                        text,
-                        kind: NoticeKind::Done,
-                        until: now + 3.0,
-                    });
-                }
-                PassOutcome::Previewed => {
-                    self.appliance.list_previews();
-                }
-                PassOutcome::Cancelled => {
-                    let what = match finished.kind {
-                        PassKind::Scan => "Scan",
-                        PassKind::Preview => "Preview",
-                    };
-                    self.notices.push(Notice {
-                        text: format!("{what} cancelled"),
-                        kind: NoticeKind::Done,
-                        until: now + 3.0,
-                    });
-                }
-                PassOutcome::Failed { message } => {
-                    self.notices.push(Notice {
-                        text: message,
-                        kind: NoticeKind::Failed,
-                        until: now + 10.0,
-                    });
+                    PassOutcome::Previewed => {
+                        self.appliance.list_previews();
+                    }
+                    PassOutcome::Cancelled => {
+                        let what = match finished.kind {
+                            PassKind::Scan => "Scan",
+                            PassKind::Preview => "Preview",
+                        };
+                        self.notices.push(Notice {
+                            text: format!("{what} cancelled"),
+                            kind: NoticeKind::Done,
+                            until: now + 3.0,
+                        });
+                    }
+                    PassOutcome::Failed { message } => {
+                        self.notices.push(Notice {
+                            text: message,
+                            kind: NoticeKind::Failed,
+                            until: now + 10.0,
+                        });
+                    }
                 }
             }
         }
@@ -233,6 +246,10 @@ impl eframe::App for App {
                         "Scanner reset complete".to_owned()
                     }
                 }
+                Reply::Hardware(response) => match self.hardware_page.apply_response(ctx, response) {
+                    Some(msg) => msg,
+                    None => continue,
+                },
                 Reply::Renamed(scan) => {
                     self.appliance.list_scans();
                     format!("Renamed to {}", scan.name)
@@ -249,8 +266,10 @@ impl eframe::App for App {
                     self.cancel_requested_for = None;
                     self.scan_page.clear_live_preview();
                     self.scan_page.clear_previews();
+                    self.hardware_page.clear_device_state();
                     self.appliance.list_previews();
                     self.appliance.list_scans();
+                    self.appliance.hardware_background(HardwareCommand::Capabilities);
                     format!("Connected via WebUSB: {device_name}")
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -261,6 +280,7 @@ impl eframe::App for App {
                     self.cancel_requested_for = None;
                     self.scan_page.clear_live_preview();
                     self.scan_page.clear_previews();
+                    self.hardware_page.clear_device_state();
                     if !self.appliance.is_standalone_usb() {
                         self.appliance.list_previews();
                         if self.page == Page::Scans {
@@ -272,6 +292,7 @@ impl eframe::App for App {
                     "Disconnected WebUSB scanner".to_owned()
                 }
                 Reply::Failed(error) => {
+                    self.hardware_page.on_command_failed();
                     self.notices.push(Notice {
                         text: error.to_string(),
                         kind: NoticeKind::Failed,
@@ -296,12 +317,15 @@ impl eframe::App for App {
                 for (page, name) in [
                     (Page::Scan, "Scan"),
                     (Page::Scans, "Files"),
+                    (Page::Hardware, "Hardware"),
                     (Page::Settings, "Settings"),
                 ] {
                     if ui.selectable_label(self.page == page, name).clicked() && self.page != page {
                         self.page = page;
                         if page == Page::Scans {
                             self.appliance.list_scans();
+                        } else if page == Page::Hardware && self.hardware_page.capabilities.is_none() {
+                            self.appliance.hardware_background(HardwareCommand::Capabilities);
                         }
                     }
                 }
@@ -443,10 +467,20 @@ impl eframe::App for App {
             });
 
         egui::CentralPanel::default().show(ui, |ui| match self.page {
-            Page::Scan => self
-                .scan_page
-                .ui(ui, &mut self.appliance, self.active_pass.as_ref()),
+            Page::Scan => self.scan_page.ui(
+                ui,
+                &mut self.appliance,
+                self.active_pass.as_ref(),
+                self.last_exposure.as_ref(),
+                self.hardware_page.capabilities.as_ref(),
+            ),
             Page::Scans => self.scans_page.ui(ui, &mut self.appliance),
+            Page::Hardware => self.hardware_page.ui(
+                ui,
+                &mut self.appliance,
+                self.active_pass.is_some(),
+                self.last_exposure.as_ref(),
+            ),
             Page::Settings => {
                 ui.horizontal(|ui| {
                     ui.label("Theme");

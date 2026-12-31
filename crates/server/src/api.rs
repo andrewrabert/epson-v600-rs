@@ -9,11 +9,13 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use epson_v600::hardware::{HardwareCommand, HardwareResponse};
 use epson_v600::scan::{Scan, ScanName};
 use epson_v600::scanner::{ActivePass, ResetRequest, ScanSettings};
 use tokio_util::io::ReaderStream;
 use tower_http::trace::TraceLayer;
 
+use crate::EMBEDDED_FIRMWARE;
 use crate::archive::{Archive, ArchiveError};
 use crate::escl::EsclState;
 use crate::scanner::{Scanner, ScannerError};
@@ -155,7 +157,9 @@ pub fn router(appliance: Arc<Appliance>) -> Router {
         .route("/api/v1/previews/{id}", get(preview_by_id))
         .route("/api/v1/pass", get(pass_status).delete(cancel_pass))
         .route("/api/v1/pass/ws", get(pass_ws))
-        .route("/api/v1/scanner/reset", post(reset_scanner));
+        .route("/api/v1/scanner/reset", post(reset_scanner))
+        .route("/api/v1/hardware", post(hardware_command))
+        .route("/api/v1/firmware", get(download_firmware));
     if appliance.escl.config.enabled {
         router = router.merge(crate::escl::router(Arc::clone(&appliance)));
     }
@@ -298,6 +302,28 @@ async fn reset_scanner(
 ) -> Result<StatusCode, ApiError> {
     appliance.scanner.reset(req.usb).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn hardware_command(
+    State(appliance): State<Arc<Appliance>>,
+    Json(cmd): Json<HardwareCommand>,
+) -> Result<Json<HardwareResponse>, ApiError> {
+    Ok(Json(appliance.scanner.execute_hardware(cmd).await?))
+}
+
+async fn download_firmware() -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                header::CONTENT_DISPOSITION,
+                r#"attachment; filename="esfwA1.bin""#,
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        EMBEDDED_FIRMWARE,
+    )
+        .into_response()
 }
 
 async fn pass_status(State(appliance): State<Arc<Appliance>>) -> Response {
@@ -532,9 +558,35 @@ mod tests {
         let missing = preview_by_id(State(Arc::clone(&appliance)), Named(9999)).await;
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
 
-        let reset_resp = reset_scanner(State(appliance), Json(ResetRequest { usb: true }))
+        let reset_resp = reset_scanner(State(Arc::clone(&appliance)), Json(ResetRequest { usb: true }))
             .await
             .unwrap();
         assert_eq!(reset_resp, StatusCode::NO_CONTENT);
+
+        let caps = hardware_command(State(Arc::clone(&appliance)), Json(HardwareCommand::Capabilities))
+            .await
+            .unwrap()
+            .0;
+        assert!(matches!(caps, HardwareResponse::Capabilities(_)));
+
+        let info = hardware_command(State(Arc::clone(&appliance)), Json(HardwareCommand::Info))
+            .await
+            .unwrap()
+            .0;
+        assert!(matches!(info, HardwareResponse::Info(_)));
+
+        let rejected = hardware_command(
+            State(Arc::clone(&appliance)),
+            Json(HardwareCommand::DiagServiceCe { confirm: false }),
+        )
+        .await;
+        assert!(rejected.is_err());
+
+        let fw_resp = download_firmware().await;
+        assert_eq!(fw_resp.status(), StatusCode::OK);
+        let fw_bytes = axum::body::to_bytes(fw_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(fw_bytes.as_ref(), EMBEDDED_FIRMWARE);
     }
 }

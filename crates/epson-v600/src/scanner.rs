@@ -781,6 +781,247 @@ impl From<Crops> for Vec<Crop> {
     }
 }
 
+/// Optical mode used when [`Source::TransparencyUnit`] is selected.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Display,
+    EnumString,
+    VariantArray,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+pub enum TpuMode {
+    #[default]
+    Positive,
+    Negative,
+    #[strum(serialize = "Area 2 Positive")]
+    Area2Positive,
+    #[strum(serialize = "Area 2 Negative")]
+    Area2Negative,
+    #[strum(serialize = "IR (Digital ICE)")]
+    Ir,
+    #[strum(serialize = "IR Mode 6")]
+    IrMode6,
+}
+
+/// Optional single-channel color dropout (overrides normal RGB/Gray conversion to one CCD channel).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Display,
+    EnumString,
+    VariantArray,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+pub enum DropoutChannel {
+    #[default]
+    None,
+    Red,
+    Green,
+    Blue,
+}
+
+/// Flatbed illumination lamp selection.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Display,
+    EnumString,
+    VariantArray,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+pub enum FbfLampMode {
+    #[default]
+    Dual,
+    Main,
+    Sub,
+}
+
+/// Flatbed post-calibration lamp PWM attenuation (`ESC 0xD7`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Display,
+    EnumString,
+    VariantArray,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+pub enum LampPowerPct {
+    #[default]
+    #[strum(serialize = "100%")]
+    Full100,
+    #[strum(serialize = "85%")]
+    Pct85,
+    #[strum(serialize = "58%")]
+    Pct58,
+    #[strum(serialize = "3%")]
+    Pct3,
+}
+
+/// On-device hardware gamma curve (`1E 5A` + optional 256-entry `1E 84` user LUT).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Display,
+    EnumString,
+    VariantArray,
+    SerializeDisplay,
+    DeserializeFromStr,
+)]
+pub enum HwGammaMode {
+    #[default]
+    Linear,
+    #[strum(serialize = "Power (~1.8)")]
+    Power1_8,
+    #[strum(serialize = "Custom LUT")]
+    Custom,
+}
+
+/// Optional manual AFE & exposure overrides for locked / repeatable scans.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ManualExposureOptions {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_calibration: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub afe_offsets: Option<[u16; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub afe_gains: Option<[u8; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lamp_pwm_us: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shutters_us: Option<[u32; 3]>,
+}
+
+impl ManualExposureOptions {
+    pub fn is_default(&self) -> bool {
+        !self.skip_calibration
+            && self.afe_offsets.is_none()
+            && self.afe_gains.is_none()
+            && self.lamp_pwm_us.is_none()
+            && self.shutters_us.is_none()
+    }
+}
+
+fn default_binary_threshold() -> u8 {
+    128
+}
+
+fn default_hw_gamma_value() -> f64 {
+    2.2
+}
+
+fn default_warmup_timeout_secs() -> u64 {
+    60
+}
+
+/// Optional advanced hardware & imaging overrides. Defaults preserve exact standard scan behavior.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AdvancedScanOptions {
+    pub tpu_mode: TpuMode,
+    pub dropout_channel: DropoutChannel,
+    #[serde(default = "default_binary_threshold")]
+    pub binary_threshold: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_x_dpi: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_y_dpi: Option<u32>,
+    pub fbf_lamp: FbfLampMode,
+    pub lamp_power: LampPowerPct,
+    pub high_speed: bool,
+    pub fast_mode: bool,
+    pub disable_shading: bool,
+    pub hw_gamma: HwGammaMode,
+    #[serde(default = "default_hw_gamma_value")]
+    pub hw_gamma_value: f64,
+    #[serde(default = "default_warmup_timeout_secs")]
+    pub warmup_timeout_secs: u64,
+    pub raw_output: bool,
+    pub exposure: ManualExposureOptions,
+}
+
+impl Default for AdvancedScanOptions {
+    fn default() -> Self {
+        Self {
+            tpu_mode: TpuMode::default(),
+            dropout_channel: DropoutChannel::default(),
+            binary_threshold: default_binary_threshold(),
+            custom_x_dpi: None,
+            custom_y_dpi: None,
+            fbf_lamp: FbfLampMode::default(),
+            lamp_power: LampPowerPct::default(),
+            high_speed: false,
+            fast_mode: false,
+            disable_shading: false,
+            hw_gamma: HwGammaMode::default(),
+            hw_gamma_value: default_hw_gamma_value(),
+            warmup_timeout_secs: default_warmup_timeout_secs(),
+            raw_output: false,
+            exposure: ManualExposureOptions::default(),
+        }
+    }
+}
+
+impl AdvancedScanOptions {
+    pub fn is_default(&self) -> bool {
+        self.tpu_mode == TpuMode::default()
+            && self.dropout_channel == DropoutChannel::default()
+            && self.binary_threshold == default_binary_threshold()
+            && self.custom_x_dpi.is_none()
+            && self.custom_y_dpi.is_none()
+            && self.fbf_lamp == FbfLampMode::default()
+            && self.lamp_power == LampPowerPct::default()
+            && !self.high_speed
+            && !self.fast_mode
+            && !self.disable_shading
+            && self.hw_gamma == HwGammaMode::default()
+            && (self.hw_gamma_value - default_hw_gamma_value()).abs() < 1e-9
+            && self.warmup_timeout_secs == default_warmup_timeout_secs()
+            && !self.raw_output
+            && self.exposure.is_default()
+    }
+}
+
+/// Calibrated / active exposure & AFE parameters reported by the hardware for a pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExposureSnapshot {
+    pub afe_offsets: [u16; 3],
+    pub afe_gains: [u8; 3],
+    pub line_period_us: u32,
+    pub lamp1_pwm_us: u32,
+    pub lamp2_pwm_us: u32,
+    pub tpu_lamp_pwm_us: u32,
+    pub shutters_us: [u32; 3],
+    pub high_speed_table: bool,
+    pub fast_preview_1e68: bool,
+}
+
 /// Everything a scan is made with.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(try_from = "ScanSettingsWire", rename_all = "camelCase")]
@@ -793,6 +1034,8 @@ pub struct ScanSettings {
     pub gamma_correction: GammaCorrection,
     pub color_correction: ColorCorrection,
     pub color_space: ColorSpace,
+    #[serde(default, skip_serializing_if = "AdvancedScanOptions::is_default")]
+    pub advanced: AdvancedScanOptions,
 }
 
 impl ScanSettings {
@@ -815,11 +1058,21 @@ struct ScanSettingsWire {
     gamma_correction: GammaCorrection,
     color_correction: ColorCorrection,
     color_space: ColorSpace,
+    #[serde(default)]
+    advanced: AdvancedScanOptions,
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("scan settings must specify 'crops'")]
-pub struct ScanSettingsError;
+pub enum ScanSettingsError {
+    #[error("scan settings must specify 'crops'")]
+    MissingCrops,
+    #[error("AFE gain index {0} exceeds hardware maximum 63")]
+    InvalidAfeGain(u8),
+    #[error("custom DPI must be between 50 and 12800 (got {0})")]
+    InvalidCustomDpi(u32),
+    #[error("hardware gamma value must be finite and positive")]
+    InvalidHwGamma,
+}
 
 impl TryFrom<ScanSettingsWire> for ScanSettings {
     type Error = ScanSettingsError;
@@ -828,8 +1081,26 @@ impl TryFrom<ScanSettingsWire> for ScanSettings {
         let crops = match (wire.crops, wire.area) {
             (Some(crops), _) => crops,
             (None, Some(area)) => Crops::single(Crop::new(area, wire.rotation)),
-            (None, None) => return Err(ScanSettingsError),
+            (None, None) => return Err(ScanSettingsError::MissingCrops),
         };
+        if let Some(gains) = wire.advanced.exposure.afe_gains {
+            for g in gains {
+                if g > 63 {
+                    return Err(ScanSettingsError::InvalidAfeGain(g));
+                }
+            }
+        }
+        for dpi in [wire.advanced.custom_x_dpi, wire.advanced.custom_y_dpi]
+            .into_iter()
+            .flatten()
+        {
+            if !(50..=12800).contains(&dpi) {
+                return Err(ScanSettingsError::InvalidCustomDpi(dpi));
+            }
+        }
+        if !wire.advanced.hw_gamma_value.is_finite() || wire.advanced.hw_gamma_value <= 0.0 {
+            return Err(ScanSettingsError::InvalidHwGamma);
+        }
         Ok(Self {
             crops,
             mode: wire.mode,
@@ -839,6 +1110,7 @@ impl TryFrom<ScanSettingsWire> for ScanSettings {
             gamma_correction: wire.gamma_correction,
             color_correction: wire.color_correction,
             color_space: wire.color_space,
+            advanced: wire.advanced,
         })
     }
 }
@@ -985,6 +1257,9 @@ pub struct FinishedPass {
     pub id: u64,
     pub kind: PassKind,
     pub outcome: PassOutcome,
+    /// Calibrated / locked exposure parameters from the pass, when hardware ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<ExposureSnapshot>,
 }
 
 /// Snapshot of what the scanner is doing right now.
@@ -1178,6 +1453,7 @@ mod tests {
                 id: 2,
                 kind: PassKind::Preview,
                 outcome: PassOutcome::Cancelled,
+                exposure: None,
             }),
         };
         assert_eq!(status.active.as_ref().unwrap().progress(), 0.5);

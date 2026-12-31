@@ -18,20 +18,26 @@ use std::sync::mpsc::Sender;
 
 use chrono::{DateTime, Utc};
 use eframe::egui;
+use epson_v600::hardware::{HardwareCommand, HardwareResponse, UsbDeviceInfo};
 use epson_v600::scan::{Scan, ScanName};
 use epson_v600::scanner::{
-    ActivePass, Crops, FinishedPass, Format, PassKind, PassOutcome, PassStage, PreviewStrip, ScanArea,
-    ScanSettings, ScannerStatus,
+    ActivePass, Crops, ExposureSnapshot, FinishedPass, Format, PassKind, PassOutcome, PassStage,
+    PreviewStrip, ScanArea, ScanSettings, ScannerStatus,
 };
 use epson_v600_imaging::EMBEDDED_FIRMWARE;
+use epson_v600_imaging::hardware::{
+    execute_hardware_command, execute_raw_hardware_command, exposure_snapshot, hardware_capabilities,
+    requires_raw_open,
+};
 use epson_v600_imaging::imaging::{
-    ColorProcessor, JpegOptions, PREVIEW_MAX_SIDE, RotatingScanEncoder, ScanFileEncoder, StreamingRgbResizer,
-    THUMBNAIL_MAX_SIDE, VerticalResampler, encode_jpeg_to_writer, encode_mode_and_depth,
-    encoded_bytes_per_pixel, fit_within_dimensions, format_extension, rotate_pixels, rotated_dimensions,
-    unpack_u16_le,
+    ColorProcessor, HorizontalResampler, JpegOptions, PREVIEW_MAX_SIDE, RotatingScanEncoder, ScanFileEncoder,
+    StreamingRgbResizer, THUMBNAIL_MAX_SIDE, VerticalResampler, encode_jpeg_to_writer,
+    encode_mode_depth_advanced, encoded_bytes_per_pixel_advanced, fit_within_dimensions,
+    format_extension_for_settings, rotate_pixels, rotated_dimensions, unpack_hw_line_to_u16,
 };
 use epson_v600_imaging::pipeline::{
-    CropPixelRect, PREVIEW_RESOLUTION, PreviewStore, build_hw_scan_config, crop_pixel_rect, resolution_dpi,
+    CropPixelRect, PREVIEW_RESOLUTION, PreviewStore, build_hw_scan_config_from_settings, crop_pixel_rect_xy,
+    resolution_dpi,
 };
 use esint_v600::driver::{ScanSetupStage, V600Driver};
 use esint_v600::usb::UsbTransport;
@@ -147,15 +153,28 @@ enum WorkerCommand {
     Reset {
         usb: bool,
     },
+    Hardware {
+        request: HardwareCommand,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum WorkerResult {
-    PassDone { kind: PassKind },
-    ResetDone { usb: bool },
+    PassDone {
+        kind: PassKind,
+        exposure: Option<ExposureSnapshot>,
+    },
+    ResetDone {
+        usb: bool,
+    },
+    HardwareDone {
+        response: HardwareResponse,
+    },
     Cancelled,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -293,6 +312,7 @@ pub fn worker_exec(
 
     let result = match cmd {
         WorkerCommand::Reset { usb } => run_worker_reset(usb, io_fn, sleep_fn),
+        WorkerCommand::Hardware { request } => run_worker_hardware(&request, io_fn, sleep_fn),
         WorkerCommand::Pass {
             pass_id,
             kind,
@@ -336,6 +356,30 @@ fn run_worker_reset(usb: bool, io_fn: &Function, sleep_fn: &Function) -> WorkerR
     }
 }
 
+fn run_worker_hardware(cmd: &HardwareCommand, io_fn: &Function, sleep_fn: &Function) -> WorkerResult {
+    if matches!(cmd, HardwareCommand::Capabilities) {
+        return WorkerResult::HardwareDone {
+            response: HardwareResponse::Capabilities(Box::new(hardware_capabilities())),
+        };
+    }
+    let transport = WorkerUsbTransport {
+        io_fn: io_fn.clone(),
+        sleep_fn: sleep_fn.clone(),
+    };
+    let result = if requires_raw_open(cmd) {
+        execute_raw_hardware_command(Box::new(transport), cmd)
+    } else {
+        match V600Driver::open(Box::new(transport), EMBEDDED_FIRMWARE) {
+            Ok(mut driver) => execute_hardware_command(&mut driver, cmd),
+            Err(message) => Err(message),
+        }
+    };
+    match result {
+        Ok(response) => WorkerResult::HardwareDone { response },
+        Err(message) => WorkerResult::Error { message },
+    }
+}
+
 struct WorkerCropScanOutput {
     buf: Rc<RefCell<Vec<u8>>>,
     encoder: RotatingScanEncoder<SharedVecWriter>,
@@ -368,15 +412,16 @@ fn run_worker_pass(
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now());
 
-    let target_dpi = match kind {
-        PassKind::Scan => resolution_dpi(settings.resolution),
-        PassKind::Preview => resolution_dpi(PREVIEW_RESOLUTION),
+    let target_dpi_override = match kind {
+        PassKind::Scan => None,
+        PassKind::Preview => Some(resolution_dpi(PREVIEW_RESOLUTION)),
     };
     let bounding = settings.crops.bounding_area();
-    let (hw_cfg, out_height) = build_hw_scan_config(bounding, target_dpi);
-    let out_width = hw_cfg.width;
+    let (hw_cfg, out_width, out_height, target_x_dpi, target_y_dpi) =
+        build_hw_scan_config_from_settings(bounding, settings, target_dpi_override);
     let is_single = settings.crops.len() == 1;
-    let bpp = encoded_bytes_per_pixel(settings.mode, settings.depth);
+    let bpp =
+        encoded_bytes_per_pixel_advanced(settings.mode, settings.depth, settings.advanced.dropout_channel);
 
     let color = match ColorProcessor::new(
         bounding.source(),
@@ -435,11 +480,20 @@ fn run_worker_pass(
         return WorkerResult::Cancelled;
     }
 
+    let exposure = Some(exposure_snapshot(session.exposure_summary()));
     emit_stage(PassStage::Scanning);
 
     let mut crop_stages = Vec::with_capacity(settings.crops.len());
     for &crop in settings.crops.iter() {
-        let rect = crop_pixel_rect(bounding, crop.area, target_dpi, out_width, out_height, is_single);
+        let rect = crop_pixel_rect_xy(
+            bounding,
+            crop.area,
+            target_x_dpi,
+            target_y_dpi,
+            out_width,
+            out_height,
+            is_single,
+        );
         let preview_resizer = if is_single {
             None
         } else {
@@ -452,12 +506,18 @@ fn run_worker_pass(
         let scan_out = if kind == PassKind::Scan {
             let buf = Rc::new(RefCell::new(Vec::new()));
             let (out_rot_w, out_rot_h) = rotated_dimensions(rect.width, rect.height, crop.rotation);
-            let encoder = match ScanFileEncoder::new(
+            let (rot_x_dpi, rot_y_dpi) = if crop.rotation.swaps_axes() {
+                (target_y_dpi, target_x_dpi)
+            } else {
+                (target_x_dpi, target_y_dpi)
+            };
+            let encoder = match ScanFileEncoder::new_xy(
                 SharedVecWriter(Rc::clone(&buf)),
                 settings,
                 out_rot_w,
                 out_rot_h,
-                target_dpi,
+                rot_x_dpi,
+                rot_y_dpi,
                 now,
                 color.output_icc(),
             ) {
@@ -495,10 +555,12 @@ fn run_worker_pass(
 
     let (pv_w, pv_h) = fit_within_dimensions(out_width, out_height, PREVIEW_MAX_SIDE);
     let mut preview_resizer = StreamingRgbResizer::new(out_width, out_height, pv_w, pv_h);
+    let horizontal = HorizontalResampler::new(hw_cfg.width, out_width);
     let mut vertical = VerticalResampler::new(hw_cfg.height, out_height);
 
-    let mut raw_u16 = Vec::with_capacity(out_width as usize * 3);
-    let mut icc_scratch = Vec::with_capacity(out_width as usize * 3);
+    let mut raw_u16 = Vec::with_capacity(hw_cfg.width as usize * 3);
+    let mut icc_scratch = Vec::with_capacity(hw_cfg.width as usize * 3);
+    let mut horiz_u16 = Vec::with_capacity(out_width as usize * 3);
     let mut row_bytes = Vec::new();
     let mut row_rgb8 = Vec::with_capacity(out_width as usize * 3);
 
@@ -528,17 +590,26 @@ fn run_worker_pass(
             return WorkerResult::Cancelled;
         }
 
-        unpack_u16_le(&raw_line, &mut raw_u16);
+        unpack_hw_line_to_u16(&raw_line, hw_cfg.bit_depth, &mut raw_u16);
         if let Err(message) = color.process_rgb16(&mut raw_u16, &mut icc_scratch) {
             let _ = session.cancel();
             return WorkerResult::Error { message };
         }
 
-        let push_res = vertical.push_row(hw_y, &raw_u16, |out_y, rgb16| -> Result<(), String> {
-            encode_mode_and_depth(
+        let row_for_vert: &[u16] = if horizontal.is_identity() {
+            &raw_u16
+        } else {
+            horizontal.resample_rgb16(&raw_u16, &mut horiz_u16);
+            &horiz_u16
+        };
+
+        let push_res = vertical.push_row(hw_y, row_for_vert, |out_y, rgb16| -> Result<(), String> {
+            encode_mode_depth_advanced(
                 rgb16,
                 settings.mode,
                 settings.depth,
+                settings.advanced.dropout_channel,
+                settings.advanced.binary_threshold,
                 &mut row_bytes,
                 &mut row_rgb8,
             );
@@ -687,8 +758,12 @@ fn run_worker_pass(
 
     // Finish scan file encoders & thumbnails for scan passes.
     if kind == PassKind::Scan {
-        let ext = format_extension(settings.format).to_owned();
-        let mime = format_mime(settings.format).to_owned();
+        let ext = format_extension_for_settings(settings).to_owned();
+        let mime = if settings.advanced.raw_output {
+            "application/octet-stream".to_owned()
+        } else {
+            format_mime(settings.format).to_owned()
+        };
         for (index, stage) in crop_stages.into_iter().enumerate() {
             if check_cancelled(is_cancelled_fn) {
                 return WorkerResult::Cancelled;
@@ -735,7 +810,7 @@ fn run_worker_pass(
         }
     }
 
-    WorkerResult::PassDone { kind }
+    WorkerResult::PassDone { kind, exposure }
 }
 
 fn format_mime(format: Format) -> &'static str {
@@ -806,6 +881,7 @@ struct WebUsbInner {
     active_pass: Option<ActivePass>,
     last_pass: Option<FinishedPass>,
     pending_reset_usb: Option<bool>,
+    pending_hardware: Option<bool>,
     pending_previews: Vec<(ScanArea, Vec<u8>)>,
     pending_scans: Vec<PendingScanArtifact>,
     pending_now: DateTime<Utc>,
@@ -873,12 +949,19 @@ impl WebUsbInner {
                 outcome: PassOutcome::Failed {
                     message: "USB device disconnected".to_owned(),
                 },
+                exposure: None,
             });
             self.send_reply(false, Reply::Status(self.status_snapshot()));
         }
         if self.pending_reset_usb.take().is_some() {
             self.send_reply(
                 true,
+                Reply::Failed(ApplianceError::Refused("USB device disconnected".to_owned())),
+            );
+        }
+        if let Some(foreground) = self.pending_hardware.take() {
+            self.send_reply(
+                foreground,
                 Reply::Failed(ApplianceError::Refused("USB device disconnected".to_owned())),
             );
         }
@@ -906,6 +989,7 @@ impl WebUsbBackend {
             active_pass: None,
             last_pass: None,
             pending_reset_usb: None,
+            pending_hardware: None,
             pending_previews: Vec::new(),
             pending_scans: Vec::new(),
             pending_now: Utc::now(),
@@ -1077,8 +1161,8 @@ impl WebUsbBackend {
         if st.connected.is_none() {
             return Err("no WebUSB scanner connected; click 'Connect USB' first".to_owned());
         }
-        if st.active_pass.is_some() || st.pending_reset_usb.is_some() {
-            return Err("the scanner is busy with another pass".to_owned());
+        if st.active_pass.is_some() || st.pending_reset_usb.is_some() || st.pending_hardware.is_some() {
+            return Err("the scanner is busy with another operation".to_owned());
         }
 
         let settings = match kind {
@@ -1088,13 +1172,14 @@ impl WebUsbBackend {
             },
             PassKind::Scan => settings.clone(),
         };
-        let target_dpi = match kind {
-            PassKind::Scan => resolution_dpi(settings.resolution),
-            PassKind::Preview => resolution_dpi(PREVIEW_RESOLUTION),
+        let target_dpi_override = match kind {
+            PassKind::Scan => None,
+            PassKind::Preview => Some(resolution_dpi(PREVIEW_RESOLUTION)),
         };
         let bounding = settings.crops.bounding_area();
-        let (hw_cfg, total_lines) = build_hw_scan_config(bounding, target_dpi);
-        let (pv_w, pv_h) = fit_within_dimensions(hw_cfg.width, total_lines, PREVIEW_MAX_SIDE);
+        let (_hw_cfg, out_width, total_lines, _tx_dpi, _ty_dpi) =
+            build_hw_scan_config_from_settings(bounding, &settings, target_dpi_override);
+        let (pv_w, pv_h) = fit_within_dimensions(out_width, total_lines, PREVIEW_MAX_SIDE);
 
         let id = st.next_pass_id;
         st.next_pass_id += 1;
@@ -1149,8 +1234,8 @@ impl WebUsbBackend {
         if st.connected.is_none() {
             return Err("no WebUSB scanner connected; click 'Connect USB' first".to_owned());
         }
-        if st.active_pass.is_some() || st.pending_reset_usb.is_some() {
-            return Err("the scanner is busy with another pass".to_owned());
+        if st.active_pass.is_some() || st.pending_reset_usb.is_some() || st.pending_hardware.is_some() {
+            return Err("the scanner is busy with another operation".to_owned());
         }
         st.pending_reset_usb = Some(usb);
         let cmd_json = serde_json::to_string(&WorkerCommand::Reset { usb }).map_err(|e| e.to_string())?;
@@ -1161,6 +1246,64 @@ impl WebUsbBackend {
             return Err(err);
         }
         Ok(())
+    }
+
+    pub fn hardware(&self, cmd: HardwareCommand, foreground: bool) -> Result<(), String> {
+        match cmd {
+            HardwareCommand::Capabilities => {
+                self.inner.borrow().send_reply(
+                    foreground,
+                    Reply::Hardware(HardwareResponse::Capabilities(Box::new(hardware_capabilities()))),
+                );
+                return Ok(());
+            }
+            HardwareCommand::UsbDevices => {
+                let st = self.inner.borrow();
+                let devices = st
+                    .connected
+                    .as_ref()
+                    .map(|dev| {
+                        vec![UsbDeviceInfo {
+                            bus_addr: "webusb".to_owned(),
+                            dev_path: "navigator.usb".to_owned(),
+                            vid: EPSON_VID,
+                            pid: V600_PID,
+                            product: dev.label.clone(),
+                            speed_mbps: "480".to_owned(),
+                            accessible: true,
+                        }]
+                    })
+                    .unwrap_or_default();
+                st.send_reply(
+                    foreground,
+                    Reply::Hardware(HardwareResponse::UsbDevices { devices }),
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
+
+        let mut st = self.inner.borrow_mut();
+        if st.connected.is_none() {
+            return Err("no WebUSB scanner connected; click 'Connect USB' first".to_owned());
+        }
+        if st.active_pass.is_some() || st.pending_reset_usb.is_some() || st.pending_hardware.is_some() {
+            return Err("the scanner is busy with another operation".to_owned());
+        }
+        st.pending_hardware = Some(foreground);
+        let cmd_json =
+            serde_json::to_string(&WorkerCommand::Hardware { request: cmd }).map_err(|e| e.to_string())?;
+        drop(st);
+
+        if let Err(err) = dispatch_worker_command(Rc::clone(&self.inner), cmd_json) {
+            self.inner.borrow_mut().pending_hardware = None;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn download_firmware(&self) -> Result<(), String> {
+        trigger_browser_download("esfwA1.bin", "application/octet-stream", EMBEDDED_FIRMWARE)
     }
 }
 
@@ -1521,6 +1664,22 @@ fn handle_worker_done(inner: Rc<RefCell<WebUsbInner>>, result_json: &str) {
         }
         return;
     }
+    if let Some(foreground) = st.pending_hardware.take() {
+        match parsed {
+            WorkerResult::HardwareDone { response } => st.send_reply(foreground, Reply::Hardware(response)),
+            WorkerResult::Error { message } => {
+                st.send_reply(foreground, Reply::Failed(ApplianceError::Refused(message)));
+            }
+            WorkerResult::Cancelled => {
+                st.send_reply(
+                    foreground,
+                    Reply::Failed(ApplianceError::Refused("hardware command cancelled".to_owned())),
+                );
+            }
+            _ => {}
+        }
+        return;
+    }
 
     let Some(active) = st.active_pass.take() else {
         return;
@@ -1529,8 +1688,8 @@ fn handle_worker_done(inner: Rc<RefCell<WebUsbInner>>, result_json: &str) {
     let pending_scans = std::mem::take(&mut st.pending_scans);
     let now = st.pending_now;
 
-    let outcome = match parsed {
-        WorkerResult::PassDone { kind } => {
+    let (outcome, exposure) = match parsed {
+        WorkerResult::PassDone { kind, exposure } => {
             st.previews.push_batch(pending_previews);
             if kind == PassKind::Scan && !pending_scans.is_empty() {
                 let ext = pending_scans[0].ext.clone();
@@ -1555,20 +1714,21 @@ fn handle_worker_done(inner: Rc<RefCell<WebUsbInner>>, result_json: &str) {
                         },
                     );
                 }
-                PassOutcome::Scanned { scans: created }
+                (PassOutcome::Scanned { scans: created }, exposure)
             } else {
-                PassOutcome::Previewed
+                (PassOutcome::Previewed, exposure)
             }
         }
-        WorkerResult::Cancelled => PassOutcome::Cancelled,
-        WorkerResult::Error { message } => PassOutcome::Failed { message },
-        WorkerResult::ResetDone { .. } => PassOutcome::Previewed,
+        WorkerResult::Cancelled => (PassOutcome::Cancelled, None),
+        WorkerResult::Error { message } => (PassOutcome::Failed { message }, None),
+        WorkerResult::ResetDone { .. } | WorkerResult::HardwareDone { .. } => (PassOutcome::Previewed, None),
     };
 
     st.last_pass = Some(FinishedPass {
         id: active.id,
         kind: active.kind,
         outcome,
+        exposure,
     });
     st.send_reply(false, Reply::Status(st.status_snapshot()));
 }
@@ -1584,11 +1744,16 @@ fn handle_worker_failure(inner: Rc<RefCell<WebUsbInner>>, message: String) {
         st.send_reply(true, Reply::Failed(ApplianceError::Refused(message)));
         return;
     }
+    if let Some(foreground) = st.pending_hardware.take() {
+        st.send_reply(foreground, Reply::Failed(ApplianceError::Refused(message)));
+        return;
+    }
     if let Some(active) = st.active_pass.take() {
         st.last_pass = Some(FinishedPass {
             id: active.id,
             kind: active.kind,
             outcome: PassOutcome::Failed { message },
+            exposure: None,
         });
         st.send_reply(false, Reply::Status(st.status_snapshot()));
     } else {

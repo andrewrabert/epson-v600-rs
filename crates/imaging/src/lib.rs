@@ -2,6 +2,7 @@
 //! and streaming image encoders used by both the native appliance server and
 //! the browser WebUSB driver.
 
+pub mod hardware;
 pub mod image;
 pub mod imaging;
 pub mod pipeline;

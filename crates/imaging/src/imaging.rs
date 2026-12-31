@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use epson_v600::scanner::{
-    ColorCorrection, ColorSpace, Depth, Format, GammaCorrection, Mode, Rotation, ScanSettings, Source,
+    ColorCorrection, ColorSpace, Depth, DropoutChannel, Format, GammaCorrection, Mode, Rotation,
+    ScanSettings, Source,
 };
 use moxcms::{ColorProfile, Layout, RenderingIntent, Transform16BitExecutor, TransformOptions};
 use zune_core::bit_depth::BitDepth as ZuneBitDepth;
@@ -51,9 +52,14 @@ pub fn rotated_dimensions(width: u32, height: u32, rotation: Rotation) -> (u32, 
 
 /// Number of encoded bytes per pixel produced by [`encode_mode_and_depth`].
 pub fn encoded_bytes_per_pixel(mode: Mode, depth: Depth) -> usize {
-    let channels = match mode {
-        Mode::Color => 3,
-        Mode::Gray | Mode::Binary => 1,
+    encoded_bytes_per_pixel_advanced(mode, depth, DropoutChannel::None)
+}
+
+/// Number of encoded bytes per pixel accounting for optional color dropout.
+pub fn encoded_bytes_per_pixel_advanced(mode: Mode, depth: Depth, dropout: DropoutChannel) -> usize {
+    let channels = match (dropout, mode) {
+        (DropoutChannel::None, Mode::Color) => 3,
+        _ => 1,
     };
     let bytes_per_sample = match depth {
         Depth::Bits8 => 1,
@@ -419,6 +425,15 @@ pub fn format_extension(format: Format) -> &'static str {
     }
 }
 
+/// File extension for a scan, honoring [`AdvancedScanOptions::raw_output`].
+pub fn format_extension_for_settings(settings: &ScanSettings) -> &'static str {
+    if settings.advanced.raw_output {
+        ".raw"
+    } else {
+        format_extension(settings.format)
+    }
+}
+
 pub fn gamma_exponent(gamma: GammaCorrection) -> f64 {
     match gamma {
         GammaCorrection::Gamma1_0 => 1.0,
@@ -535,10 +550,62 @@ pub fn encode_mode_and_depth(
     out_bytes: &mut Vec<u8>,
     rgb8_preview: &mut Vec<u8>,
 ) {
+    encode_mode_depth_advanced(
+        rgb16,
+        mode,
+        depth,
+        DropoutChannel::None,
+        128,
+        out_bytes,
+        rgb8_preview,
+    );
+}
+
+/// Like [`encode_mode_and_depth`], also supporting single-channel color dropout and configurable
+/// 1-bit binary threshold (`0..=255`).
+pub fn encode_mode_depth_advanced(
+    rgb16: &[u16],
+    mode: Mode,
+    depth: Depth,
+    dropout: DropoutChannel,
+    binary_threshold: u8,
+    out_bytes: &mut Vec<u8>,
+    rgb8_preview: &mut Vec<u8>,
+) {
     let pixels = rgb16.len() / 3;
     rgb8_preview.clear();
     rgb8_preview.reserve(pixels * 3);
     out_bytes.clear();
+
+    if dropout != DropoutChannel::None {
+        let ch_idx = match dropout {
+            DropoutChannel::Red => 0,
+            DropoutChannel::Green => 1,
+            DropoutChannel::Blue => 2,
+            DropoutChannel::None => unreachable!(),
+        };
+        let is_binary = matches!(mode, Mode::Binary);
+        let thresh16 = u16::from(binary_threshold) * 257;
+        match depth {
+            Depth::Bits8 => out_bytes.reserve(pixels),
+            Depth::Bits16 => out_bytes.reserve(pixels * 2),
+        }
+        for px in rgb16.as_chunks::<3>().0 {
+            let sample = px[ch_idx];
+            let val16 = if is_binary {
+                if sample >= thresh16 { u16::MAX } else { 0 }
+            } else {
+                sample
+            };
+            let val8 = (val16 >> 8) as u8;
+            rgb8_preview.extend_from_slice(&[val8, val8, val8]);
+            match depth {
+                Depth::Bits8 => out_bytes.push(val8),
+                Depth::Bits16 => out_bytes.extend_from_slice(&val16.to_le_bytes()),
+            }
+        }
+        return;
+    }
 
     match mode {
         Mode::Color => match depth {
@@ -560,6 +627,7 @@ pub fn encode_mode_and_depth(
         },
         Mode::Gray | Mode::Binary => {
             let is_binary = matches!(mode, Mode::Binary);
+            let thresh16 = u16::from(binary_threshold) * 257;
             match depth {
                 Depth::Bits8 => out_bytes.reserve(pixels),
                 Depth::Bits16 => out_bytes.reserve(pixels * 2),
@@ -569,7 +637,7 @@ pub fn encode_mode_and_depth(
                     ((2126u32 * u32::from(px[0]) + 7152u32 * u32::from(px[1]) + 722u32 * u32::from(px[2]))
                         / 10_000) as u16;
                 let val16 = if is_binary {
-                    if luma16 >= 32_768 { u16::MAX } else { 0 }
+                    if luma16 >= thresh16 { u16::MAX } else { 0 }
                 } else {
                     luma16
                 };
@@ -590,6 +658,19 @@ pub fn unpack_u16_le(bytes: &[u8], out: &mut Vec<u16>) {
     out.reserve(bytes.len() / 2);
     for pair in bytes.as_chunks::<2>().0 {
         out.push(u16::from_le_bytes([pair[0], pair[1]]));
+    }
+}
+
+/// Unpack either an 8-bit (`fast_mode`) or 16-bit little-endian RGB hardware scanline into `u16` samples.
+pub fn unpack_hw_line_to_u16(bytes: &[u8], hw_bit_depth: u8, out: &mut Vec<u16>) {
+    if hw_bit_depth == 8 {
+        out.clear();
+        out.reserve(bytes.len());
+        for &b in bytes {
+            out.push(u16::from(b) * 257);
+        }
+    } else {
+        unpack_u16_le(bytes, out);
     }
 }
 
@@ -1111,9 +1192,23 @@ impl<W: Write + 'static> ScanFileEncoder<W> {
         now: DateTime<Utc>,
         icc_profile: Option<&'static [u8]>,
     ) -> Result<Self, String> {
-        let channels = match settings.mode {
-            Mode::Color => 3,
-            Mode::Gray | Mode::Binary => 1,
+        Self::new_xy(writer, settings, width, height, dpi, dpi, now, icc_profile)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_xy(
+        writer: W,
+        settings: &ScanSettings,
+        width: u32,
+        height: u32,
+        x_dpi: u32,
+        y_dpi: u32,
+        now: DateTime<Utc>,
+        icc_profile: Option<&'static [u8]>,
+    ) -> Result<Self, String> {
+        let channels = match (settings.advanced.dropout_channel, settings.mode) {
+            (DropoutChannel::None, Mode::Color) => 3,
+            _ => 1,
         };
         let bit_depth = match settings.depth {
             Depth::Bits8 => 8,
@@ -1124,8 +1219,8 @@ impl<W: Write + 'static> ScanFileEncoder<W> {
             height,
             channels,
             bit_depth,
-            x_dpi: dpi,
-            y_dpi: dpi,
+            x_dpi,
+            y_dpi,
         };
         let date_time = now.format("%Y:%m:%d %H:%M:%S").to_string();
         let meta = ImageMetadata {
@@ -1135,6 +1230,14 @@ impl<W: Write + 'static> ScanFileEncoder<W> {
             date_time: Some(&date_time),
             icc_profile,
         };
+
+        if settings.advanced.raw_output {
+            return Ok(Self::Streaming(StreamingImageWriter::new(
+                ImageFormat::Raw,
+                writer,
+                spec,
+            )?));
+        }
 
         match settings.format {
             Format::Tiff => Ok(Self::Streaming(StreamingImageWriter::new_with_metadata(
@@ -1168,7 +1271,7 @@ impl<W: Write + 'static> ScanFileEncoder<W> {
                     height,
                     channels,
                     input_depth: settings.depth,
-                    dpi,
+                    dpi: x_dpi,
                     icc_profile,
                     pixels8: Vec::with_capacity(cap),
                 })

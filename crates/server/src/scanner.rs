@@ -12,16 +12,21 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use epson_v600::hardware::{HardwareCommand, HardwareResponse, UsbDeviceInfo};
 use epson_v600::scan::{ScanName, ScanNameError};
 use epson_v600::scanner::{
-    ActivePass, ColorCorrection, ColorSpace, Crop, Crops, Depth, FinishedPass, GammaCorrection, Mode,
-    PassKind, PassOutcome, PassStage, PreviewInfo, PreviewStrip, Rotation, ScanArea, ScanSettings,
-    ScannerStatus,
+    ActivePass, ColorCorrection, ColorSpace, Crop, Crops, Depth, ExposureSnapshot, FinishedPass,
+    GammaCorrection, Mode, PassKind, PassOutcome, PassStage, PreviewInfo, PreviewStrip, Rotation, ScanArea,
+    ScanSettings, ScannerStatus,
+};
+use epson_v600_imaging::hardware::{
+    execute_hardware_command, execute_raw_hardware_command, exposure_snapshot, hardware_capabilities,
+    requires_raw_open,
 };
 pub use epson_v600_imaging::pipeline::PreviewImage;
 use epson_v600_imaging::pipeline::{
-    CropPixelRect, PREVIEW_RESOLUTION, PreviewStore, build_hw_scan_config, build_hw_scan_config_xy,
-    crop_pixel_rect, encode_strip_jpeg, resolution_dpi,
+    CropPixelRect, PREVIEW_RESOLUTION, PreviewStore, build_hw_scan_config_from_settings,
+    build_hw_scan_config_xy, crop_pixel_rect_xy, encode_strip_jpeg, resolution_dpi,
 };
 use esint_v600::driver::{ScanSetupStage, V600Driver};
 use esint_v600::usb::UsbTransport;
@@ -32,10 +37,11 @@ use crate::image::{ImageFormat, ImageMetadata, ImageSpec, StreamingImageWriter};
 use crate::imaging::{
     ColorProcessor, HorizontalResampler, JpegOptions, PREVIEW_MAX_SIDE, ROTATE_IN_MEMORY_LIMIT,
     RotatingScanEncoder, ScanFileEncoder, StreamingRgbResizer, THUMBNAIL_MAX_SIDE, VerticalResampler,
-    encode_jpeg_pdf_to_writer, encode_jpeg_to_writer, encode_mode_and_depth, encoded_bytes_per_pixel,
-    fit_within_dimensions, format_extension, rotate_pixels, rotated_dimensions, unpack_u16_le,
+    encode_jpeg_pdf_to_writer, encode_jpeg_to_writer, encode_mode_and_depth, encode_mode_depth_advanced,
+    encoded_bytes_per_pixel_advanced, fit_within_dimensions, format_extension_for_settings, rotate_pixels,
+    rotated_dimensions, unpack_hw_line_to_u16, unpack_u16_le,
 };
-use crate::usbfs::{UsbfsTransport, select_device};
+use crate::usbfs::{UsbfsTransport, discover_v600_devices, select_device};
 
 /// Minimum interval between incremental preview JPEG strip broadcasts while scanning.
 const PROGRESSIVE_STRIP_INTERVAL: Duration = Duration::from_millis(200);
@@ -553,10 +559,11 @@ impl Scanner {
                 }
             };
 
-            let (reply, outcome) = match result {
+            let (reply, outcome, exposure) = match result {
                 Ok(PassOutput {
                     names,
                     previews: new_previews,
+                    exposure,
                 }) => {
                     previews.write().await.push_batch(new_previews);
                     match (names.is_empty(), archive) {
@@ -573,26 +580,27 @@ impl Scanner {
                                 }
                             }
                             match archive_err {
-                                None => (Ok(()), PassOutcome::Scanned { scans }),
+                                None => (Ok(()), PassOutcome::Scanned { scans }, exposure),
                                 Some(message) => (
                                     Err(ScannerError::Driver(message.clone())),
                                     PassOutcome::Failed { message },
+                                    exposure,
                                 ),
                             }
                         }
-                        _ => (Ok(()), PassOutcome::Scanned { scans: Vec::new() }),
+                        _ => (Ok(()), PassOutcome::Scanned { scans: Vec::new() }, exposure),
                     }
                 }
                 Err(ScannerError::Cancelled) => {
                     tracing::info!(pass_id = id, "streaming pass cancelled");
                     let _ = tx_for_err.try_send(Err(ScannerError::Cancelled.to_string()));
-                    (Err(ScannerError::Cancelled), PassOutcome::Cancelled)
+                    (Err(ScannerError::Cancelled), PassOutcome::Cancelled, None)
                 }
                 Err(err) => {
                     let message = err.to_string();
                     tracing::warn!(pass_id = id, error = %message, "streaming pass failed");
                     let _ = tx_for_err.try_send(Err(message.clone()));
-                    (Err(err), PassOutcome::Failed { message })
+                    (Err(err), PassOutcome::Failed { message }, None)
                 }
             };
 
@@ -605,6 +613,7 @@ impl Scanner {
                     id,
                     kind: PassKind::Scan,
                     outcome,
+                    exposure,
                 });
                 state.snapshot()
             };
@@ -707,6 +716,72 @@ impl Scanner {
         }
     }
 
+    /// Executes a hardware control, inspection, or diagnostic command against the scanner.
+    ///
+    /// Offline commands (`Capabilities`, `UsbDevices`) run without locking the scanner.
+    /// Hardware commands acquire the exclusive device lock and return [`ScannerError::Busy`]
+    /// if a scan or preview pass is currently running.
+    pub async fn execute_hardware(&self, cmd: HardwareCommand) -> Result<HardwareResponse, ScannerError> {
+        match cmd {
+            HardwareCommand::Capabilities => {
+                return Ok(HardwareResponse::Capabilities(Box::new(hardware_capabilities())));
+            }
+            HardwareCommand::UsbDevices => {
+                let found = discover_v600_devices().map_err(ScannerError::Driver)?;
+                let devices = found
+                    .into_iter()
+                    .map(|d| UsbDeviceInfo {
+                        bus_addr: d.bus_addr(),
+                        dev_path: d.dev_path,
+                        vid: d.vid,
+                        pid: d.pid,
+                        product: d.product,
+                        speed_mbps: d.speed_mbps,
+                        accessible: d.accessible,
+                    })
+                    .collect();
+                return Ok(HardwareResponse::UsbDevices { devices });
+            }
+            _ => {}
+        }
+
+        let guard = self
+            .lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ScannerError::Busy)?;
+        let usb_timeout = self.config.usb_timeout;
+        let open_transport = Arc::clone(&self.open_transport);
+        let timeout = match &cmd {
+            HardwareCommand::LampWarmup {
+                wait: true,
+                timeout_secs,
+            } => Duration::from_secs((*timeout_secs).clamp(1, 300) + 30),
+            _ => Duration::from_secs(60),
+        };
+
+        let handle = tokio::task::spawn_blocking(move || -> Result<HardwareResponse, ScannerError> {
+            let _guard = guard;
+            let transport = open_transport(usb_timeout, Arc::new(AtomicBool::new(false)))
+                .map_err(ScannerError::Driver)?;
+            if requires_raw_open(&cmd) {
+                execute_raw_hardware_command(transport, &cmd).map_err(ScannerError::Driver)
+            } else {
+                let mut driver =
+                    V600Driver::open(transport, EMBEDDED_FIRMWARE).map_err(ScannerError::Driver)?;
+                execute_hardware_command(&mut driver, &cmd).map_err(ScannerError::Driver)
+            }
+        });
+
+        match tokio::time::timeout(timeout, handle).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(join_err)) => Err(ScannerError::Driver(format!(
+                "hardware command worker panicked: {join_err}"
+            ))),
+            Err(_) => Err(ScannerError::TimedOut(timeout)),
+        }
+    }
+
     fn spawn_pass(
         &self,
         settings: ScanSettings,
@@ -726,13 +801,14 @@ impl Scanner {
             },
             PassKind::Scan => settings,
         };
-        let target_dpi = match kind {
-            PassKind::Scan => resolution_dpi(settings.resolution),
-            PassKind::Preview => resolution_dpi(PREVIEW_RESOLUTION),
+        let target_dpi_override = match kind {
+            PassKind::Scan => None,
+            PassKind::Preview => Some(resolution_dpi(PREVIEW_RESOLUTION)),
         };
         let bounding = settings.crops.bounding_area();
-        let (hw_cfg, total_lines) = build_hw_scan_config(bounding, target_dpi);
-        let (pv_w, pv_h) = fit_within_dimensions(hw_cfg.width, total_lines, PREVIEW_MAX_SIDE);
+        let (_hw_cfg, out_width, total_lines, _tx_dpi, _ty_dpi) =
+            build_hw_scan_config_from_settings(bounding, &settings, target_dpi_override);
+        let (pv_w, pv_h) = fit_within_dimensions(out_width, total_lines, PREVIEW_MAX_SIDE);
         let cancel = Arc::new(AtomicBool::new(false));
 
         let (active, initial_status) = {
@@ -792,7 +868,7 @@ impl Scanner {
                 let _guard = guard;
                 execute_pass_blocking(
                     &settings,
-                    target_dpi,
+                    target_dpi_override,
                     targets,
                     usb_timeout,
                     &open_transport,
@@ -811,10 +887,11 @@ impl Scanner {
                 }
             };
 
-            let (reply, outcome) = match result {
+            let (reply, outcome, exposure) = match result {
                 Ok(PassOutput {
                     names,
                     previews: new_previews,
+                    exposure,
                 }) => {
                     previews.write().await.push_batch(new_previews);
                     match (names.is_empty(), archive) {
@@ -831,24 +908,25 @@ impl Scanner {
                                 }
                             }
                             match archive_err {
-                                None => (Ok(names), PassOutcome::Scanned { scans }),
+                                None => (Ok(names), PassOutcome::Scanned { scans }, exposure),
                                 Some(message) => (
                                     Err(ScannerError::Driver(message.clone())),
                                     PassOutcome::Failed { message },
+                                    exposure,
                                 ),
                             }
                         }
-                        _ => (Ok(Vec::new()), PassOutcome::Previewed),
+                        _ => (Ok(Vec::new()), PassOutcome::Previewed, exposure),
                     }
                 }
                 Err(ScannerError::Cancelled) => {
                     tracing::info!(pass_id = id, "pass cancelled");
-                    (Err(ScannerError::Cancelled), PassOutcome::Cancelled)
+                    (Err(ScannerError::Cancelled), PassOutcome::Cancelled, None)
                 }
                 Err(err) => {
                     let message = err.to_string();
                     tracing::warn!(pass_id = id, error = %message, "pass failed");
-                    (Err(err), PassOutcome::Failed { message })
+                    (Err(err), PassOutcome::Failed { message }, None)
                 }
             };
 
@@ -857,7 +935,12 @@ impl Scanner {
                 if state.running.as_ref().is_some_and(|r| r.active.id == id) {
                     state.running = None;
                 }
-                state.last = Some(FinishedPass { id, kind, outcome });
+                state.last = Some(FinishedPass {
+                    id,
+                    kind,
+                    outcome,
+                    exposure,
+                });
                 state.snapshot()
             };
             let _ = status_tx.send(final_status);
@@ -886,11 +969,12 @@ struct CropStage {
 struct PassOutput {
     names: Vec<ScanName>,
     previews: Vec<(ScanArea, Vec<u8>)>,
+    exposure: Option<ExposureSnapshot>,
 }
 
 fn execute_pass_blocking(
     settings: &ScanSettings,
-    target_dpi: u32,
+    target_dpi_override: Option<u32>,
     targets: PassTargets,
     usb_timeout: Duration,
     open_transport: &TransportOpener,
@@ -902,10 +986,11 @@ fn execute_pass_blocking(
 
     let now = Utc::now();
     let bounding = settings.crops.bounding_area();
-    let (hw_cfg, out_height) = build_hw_scan_config(bounding, target_dpi);
-    let out_width = hw_cfg.width;
+    let (hw_cfg, out_width, out_height, target_x_dpi, target_y_dpi) =
+        build_hw_scan_config_from_settings(bounding, settings, target_dpi_override);
     let is_single = settings.crops.len() == 1;
-    let bpp = encoded_bytes_per_pixel(settings.mode, settings.depth);
+    let bpp =
+        encoded_bytes_per_pixel_advanced(settings.mode, settings.depth, settings.advanced.dropout_channel);
 
     let color = ColorProcessor::new(
         bounding.source(),
@@ -917,8 +1002,9 @@ fn execute_pass_blocking(
 
     tracing::info!(
         source = %bounding.source(),
+        hw_source = ?hw_cfg.source,
         crops = settings.crops.len(),
-        dpi = target_dpi,
+        dpi = %format!("{target_x_dpi}x{target_y_dpi}"),
         hw_dpi = %format!("{}x{}", hw_cfg.x_dpi, hw_cfg.y_dpi),
         size = %format!("{out_width}x{out_height}"),
         mode = %settings.mode,
@@ -972,6 +1058,7 @@ fn execute_pass_blocking(
         return Err(ScannerError::Cancelled);
     }
 
+    let exposure = Some(exposure_snapshot(session.exposure_summary()));
     updater.set_stage(PassStage::Scanning);
 
     let rotated_crop_count = settings
@@ -994,7 +1081,15 @@ fn execute_pass_blocking(
     // Prepare per-crop pixel slices, staged encoders, thumbnails, and per-crop preview resizers.
     let mut crop_stages = Vec::with_capacity(settings.crops.len());
     for &crop in settings.crops.iter() {
-        let rect = crop_pixel_rect(bounding, crop.area, target_dpi, out_width, out_height, is_single);
+        let rect = crop_pixel_rect_xy(
+            bounding,
+            crop.area,
+            target_x_dpi,
+            target_y_dpi,
+            out_width,
+            out_height,
+            is_single,
+        );
         let preview_resizer = if is_single {
             None
         } else {
@@ -1013,12 +1108,18 @@ fn execute_pass_blocking(
                 let thumb_guard = staging_file(&thumbnails_dir.join(".staging"), "thumb")?;
                 let img_file = File::create(img_guard.path())?;
                 let (out_rot_w, out_rot_h) = rotated_dimensions(rect.width, rect.height, crop.rotation);
-                let encoder = ScanFileEncoder::new(
+                let (rot_x_dpi, rot_y_dpi) = if crop.rotation.swaps_axes() {
+                    (target_y_dpi, target_x_dpi)
+                } else {
+                    (target_x_dpi, target_y_dpi)
+                };
+                let encoder = ScanFileEncoder::new_xy(
                     img_file,
                     settings,
                     out_rot_w,
                     out_rot_h,
-                    target_dpi,
+                    rot_x_dpi,
+                    rot_y_dpi,
                     now,
                     color.output_icc(),
                 )
@@ -1059,10 +1160,12 @@ fn execute_pass_blocking(
 
     let (pv_w, pv_h) = fit_within_dimensions(out_width, out_height, PREVIEW_MAX_SIDE);
     let mut preview_resizer = StreamingRgbResizer::new(out_width, out_height, pv_w, pv_h);
+    let horizontal = HorizontalResampler::new(hw_cfg.width, out_width);
     let mut vertical = VerticalResampler::new(hw_cfg.height, out_height);
 
-    let mut raw_u16 = Vec::with_capacity(out_width as usize * 3);
-    let mut icc_scratch = Vec::with_capacity(out_width as usize * 3);
+    let mut raw_u16 = Vec::with_capacity(hw_cfg.width as usize * 3);
+    let mut icc_scratch = Vec::with_capacity(hw_cfg.width as usize * 3);
+    let mut horiz_u16 = Vec::with_capacity(out_width as usize * 3);
     let mut row_bytes = Vec::new();
     let mut row_rgb8 = Vec::with_capacity(out_width as usize * 3);
 
@@ -1091,16 +1194,25 @@ fn execute_pass_blocking(
             return Err(ScannerError::Cancelled);
         }
 
-        unpack_u16_le(&raw_line, &mut raw_u16);
+        unpack_hw_line_to_u16(&raw_line, hw_cfg.bit_depth, &mut raw_u16);
         color
             .process_rgb16(&mut raw_u16, &mut icc_scratch)
             .map_err(ScannerError::Driver)?;
 
-        vertical.push_row(hw_y, &raw_u16, |out_y, rgb16| -> Result<(), ScannerError> {
-            encode_mode_and_depth(
+        let row_for_vert: &[u16] = if horizontal.is_identity() {
+            &raw_u16
+        } else {
+            horizontal.resample_rgb16(&raw_u16, &mut horiz_u16);
+            &horiz_u16
+        };
+
+        vertical.push_row(hw_y, row_for_vert, |out_y, rgb16| -> Result<(), ScannerError> {
+            encode_mode_depth_advanced(
                 rgb16,
                 settings.mode,
                 settings.depth,
+                settings.advanced.dropout_channel,
+                settings.advanced.binary_threshold,
                 &mut row_bytes,
                 &mut row_rgb8,
             );
@@ -1281,7 +1393,7 @@ fn execute_pass_blocking(
         let names = pick_unique_scan_names(
             &scans_dir,
             now,
-            format_extension(settings.format),
+            format_extension_for_settings(settings),
             ready_to_commit.len(),
         )?;
         for (name, (img_guard, thumb_guard)) in names.iter().zip(ready_to_commit) {
@@ -1292,6 +1404,7 @@ fn execute_pass_blocking(
         return Ok(PassOutput {
             names,
             previews: stored_previews,
+            exposure,
         });
     }
 
@@ -1299,6 +1412,7 @@ fn execute_pass_blocking(
     Ok(PassOutput {
         names: Vec::new(),
         previews: stored_previews,
+        exposure,
     })
 }
 
@@ -1879,6 +1993,7 @@ fn execute_stream_pass_blocking(
     Ok(PassOutput {
         names,
         previews: stored_previews,
+        exposure: None,
     })
 }
 
@@ -1945,6 +2060,7 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
+            ..ScanSettings::default()
         };
 
         let names = scanner.scan(&settings, &archive).await.unwrap();
@@ -2015,6 +2131,7 @@ mod tests {
                 gamma_correction: GammaCorrection::Gamma2_2,
                 color_correction: ColorCorrection::Yes,
                 color_space,
+                ..ScanSettings::default()
             };
             let names = scanner.scan(&settings, &archive).await.unwrap();
             assert_eq!(names.len(), 1);
@@ -2041,6 +2158,7 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::AdobeRgb1998,
+            ..ScanSettings::default()
         };
 
         scanner.preview(&settings).await.unwrap();
@@ -2069,6 +2187,7 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
+            ..ScanSettings::default()
         };
         scanner.preview(&settings).await.unwrap();
         assert!(scanner.preview_image().await.is_some());
@@ -2181,6 +2300,7 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
+            ..ScanSettings::default()
         };
 
         let active = scanner.start_scan(settings.clone(), archive.clone()).unwrap();
@@ -2275,6 +2395,7 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
+            ..ScanSettings::default()
         };
 
         // First run a preview to populate the stored bed preview.
@@ -2334,6 +2455,7 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
+            ..ScanSettings::default()
         };
 
         let names = scanner.scan(&settings, &archive).await.unwrap();
@@ -2398,6 +2520,7 @@ mod tests {
             gamma_correction: GammaCorrection::Gamma2_2,
             color_correction: ColorCorrection::Yes,
             color_space: ColorSpace::SrgbIec61966,
+            ..ScanSettings::default()
         };
 
         let names = scanner.scan(&multi, &archive).await.unwrap();
@@ -2431,6 +2554,176 @@ mod tests {
         assert_eq!(infos_replaced.len(), 1);
         assert_eq!(infos_replaced[0].area, base_area);
         assert_ne!(infos_replaced[0].id, base_id);
+    }
+
+    #[tokio::test]
+    async fn advanced_scan_options_and_hardware_commands_work_end_to_end() {
+        use epson_v600::hardware::{CarriageMotor, CarriageMoveTarget, LampOffTarget, LampOnTarget};
+        use epson_v600::scanner::{AdvancedScanOptions, DropoutChannel, ManualExposureOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = test_archive(&dir);
+        let scanner = mock_scanner(false, true);
+
+        // Scan with custom X/Y DPI (300x200), red dropout, manual exposure lock, and raw output.
+        let settings = ScanSettings {
+            crops: Crops::single(Crop::new(
+                ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 10.0, 8.0),
+                Rotation::Deg0,
+            )),
+            mode: Mode::Color,
+            depth: Depth::Bits8,
+            resolution: Resolution::Dpi200,
+            format: Format::Tiff,
+            advanced: AdvancedScanOptions {
+                dropout_channel: DropoutChannel::Red,
+                custom_x_dpi: Some(300),
+                custom_y_dpi: Some(200),
+                raw_output: true,
+                exposure: ManualExposureOptions {
+                    skip_calibration: true,
+                    afe_offsets: Some([140, 142, 144]),
+                    afe_gains: Some([30, 25, 27]),
+                    lamp_pwm_us: Some(900),
+                    shutters_us: None,
+                },
+                ..AdvancedScanOptions::default()
+            },
+            ..ScanSettings::default()
+        };
+        let names = scanner.scan(&settings, &archive).await.unwrap();
+        assert_eq!(names.len(), 1);
+        assert!(names[0].as_str().ends_with(".raw"));
+        let status = scanner.status();
+        let ex = status
+            .last
+            .expect("finished pass recorded")
+            .exposure
+            .expect("exposure snapshot recorded");
+        assert_eq!(ex.afe_offsets, [140, 142, 144]);
+        assert_eq!(ex.afe_gains, [30, 25, 27]);
+
+        // Exercise hardware commands over the mock transport.
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::Capabilities)
+                .await
+                .unwrap(),
+            HardwareResponse::Capabilities(_)
+        ));
+        assert!(matches!(
+            scanner.execute_hardware(HardwareCommand::Info).await.unwrap(),
+            HardwareResponse::Info(_)
+        ));
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::LampStatus)
+                .await
+                .unwrap(),
+            HardwareResponse::LampStatus(_)
+        ));
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::LampOn {
+                    target: LampOnTarget::FbfDual
+                })
+                .await
+                .unwrap(),
+            HardwareResponse::Message { .. }
+        ));
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::LampOff {
+                    target: LampOffTarget::All
+                })
+                .await
+                .unwrap(),
+            HardwareResponse::Message { .. }
+        ));
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::CarriagePos)
+                .await
+                .unwrap(),
+            HardwareResponse::CarriagePos(_)
+        ));
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::CarriageMove {
+                    motor: CarriageMotor::Fbf,
+                    target: CarriageMoveTarget::Relative { delta: 0 },
+                })
+                .await
+                .unwrap(),
+            HardwareResponse::CarriagePos(_)
+        ));
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::ButtonRead)
+                .await
+                .unwrap(),
+            HardwareResponse::Button(_)
+        ));
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::FirmwareStatus)
+                .await
+                .unwrap(),
+            HardwareResponse::FirmwareStatus(_)
+        ));
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::DiagPresets)
+                .await
+                .unwrap(),
+            HardwareResponse::DiagPresets { .. }
+        ));
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::DiagEeprom)
+                .await
+                .unwrap(),
+            HardwareResponse::DiagEeprom(_)
+        ));
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::DiagTelemetry)
+                .await
+                .unwrap(),
+            HardwareResponse::DiagTelemetry(_)
+        ));
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::DiagParamBlock)
+                .await
+                .unwrap(),
+            HardwareResponse::DiagParamBlock(_)
+        ));
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::DiagServiceD4 { d5: false })
+                .await
+                .unwrap(),
+            HardwareResponse::DiagServiceD4 { .. }
+        ));
+        assert!(matches!(
+            scanner
+                .execute_hardware(HardwareCommand::DiagServiceD6)
+                .await
+                .unwrap(),
+            HardwareResponse::DiagServiceD6 { .. }
+        ));
+        assert!(
+            scanner
+                .execute_hardware(HardwareCommand::DiagSramWrite {
+                    mem_type: 0x03,
+                    addr: 0x021F_FC00,
+                    data: vec![1, 2, 3],
+                    confirm: false,
+                })
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

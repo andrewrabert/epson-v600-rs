@@ -1,5 +1,6 @@
 //! The Epson Perfection V600 Photo scanner appliance: what it scans and the scans it keeps.
 
+pub mod hardware;
 pub mod scan;
 pub mod scanner;
 

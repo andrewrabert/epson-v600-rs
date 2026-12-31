@@ -6,6 +6,7 @@
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui;
+use epson_v600::hardware::{HardwareCommand, HardwareResponse};
 use epson_v600::scan::{Scan, ScanName};
 use epson_v600::scanner::{
     ActivePass, PreviewInfo, PreviewStrip, ResetRequest, ScanArea, ScanSettings, ScannerStatus, Source,
@@ -67,6 +68,7 @@ pub enum Reply {
     ScannerReset {
         usb: bool,
     },
+    Hardware(HardwareResponse),
     Renamed(Scan),
     Removed(ScanName),
     #[cfg(target_arch = "wasm32")]
@@ -452,6 +454,49 @@ impl Appliance {
             &ResetRequest { usb },
         );
         self.ask(request, move |_| Ok(Reply::ScannerReset { usb }));
+    }
+
+    /// Executes a hardware or diagnostic command in the foreground (shows busy spinner overlay).
+    pub fn hardware(&mut self, cmd: HardwareCommand) {
+        self.hardware_request(cmd, true);
+    }
+
+    /// Executes a hardware or diagnostic command in the background (no modal overlay; used for
+    /// offline capability fetches and live button polling).
+    pub fn hardware_background(&mut self, cmd: HardwareCommand) {
+        self.hardware_request(cmd, false);
+    }
+
+    fn hardware_request(&mut self, cmd: HardwareCommand, foreground: bool) {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            if foreground {
+                self.awaited += 1;
+            }
+            if let Err(err) = self.webusb.hardware(cmd, foreground) {
+                self.push_local(foreground, Reply::Failed(ApplianceError::Refused(err)));
+            }
+            return;
+        }
+        let request = ehttp::Request::post_json(format!("{}/api/v1/hardware", self.origin), &cmd);
+        self.send(foreground, request, |response| {
+            Ok(Reply::Hardware(response.json()?))
+        });
+    }
+
+    /// Downloads the embedded `esfwA1.bin` firmware image.
+    pub fn download_firmware(&self, ctx: &egui::Context) {
+        #[cfg(target_arch = "wasm32")]
+        if self.use_webusb {
+            if let Err(err) = self.webusb.download_firmware() {
+                self.push_local(false, Reply::Failed(ApplianceError::Refused(err)));
+            }
+            return;
+        }
+        ctx.open_url(egui::OpenUrl::same_tab(format!(
+            "{}/api/v1/firmware",
+            self.origin
+        )));
     }
 
     pub fn rename(&mut self, name: &ScanName, new_name: &ScanName) {

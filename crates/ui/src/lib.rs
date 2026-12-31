@@ -2,6 +2,7 @@
 
 mod app;
 mod appliance;
+mod hardware_page;
 mod scan_page;
 mod scans_page;
 #[cfg(target_arch = "wasm32")]
