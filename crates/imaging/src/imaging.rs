@@ -593,6 +593,130 @@ pub fn unpack_u16_le(bytes: &[u8], out: &mut Vec<u16>) {
     }
 }
 
+/// Constant-memory 1D horizontal resampler for 16-bit RGB scanlines.
+///
+/// Uses exact fractional area (box) averaging when downsampling (`src_w > dst_w`)
+/// and linear interpolation when upsampling (`src_w < dst_w`), precomputing tap
+/// weights once per scan for crisp, artifact-free non-integer ratios such as
+/// 400→300 DPI or 200→150 DPI.
+pub struct HorizontalResampler {
+    src_w: u32,
+    dst_w: u32,
+    taps: Vec<HorizontalTap>,
+}
+
+struct HorizontalTap {
+    start_sx: usize,
+    /// Fixed-point weights summing to 65536 (1.0).
+    weights: Vec<u32>,
+}
+
+impl HorizontalResampler {
+    pub fn new(src_w: u32, dst_w: u32) -> Self {
+        let src_w = src_w.max(1);
+        let dst_w = dst_w.max(1);
+        if src_w == dst_w {
+            return Self {
+                src_w,
+                dst_w,
+                taps: Vec::new(),
+            };
+        }
+        let mut taps = Vec::with_capacity(dst_w as usize);
+        if src_w > dst_w {
+            // Exact fractional area box filter.
+            let scale = src_w as f64 / dst_w as f64;
+            for dx in 0..dst_w {
+                let x0 = dx as f64 * scale;
+                let x1 = (dx + 1) as f64 * scale;
+                let sx_start = (x0.floor() as usize).min(src_w as usize - 1);
+                let sx_end = (x1.ceil() as usize).clamp(sx_start + 1, src_w as usize);
+                let mut fweights = Vec::with_capacity(sx_end - sx_start);
+                let mut sum = 0.0f64;
+                for sx in sx_start..sx_end {
+                    let lo = x0.max(sx as f64);
+                    let hi = x1.min((sx + 1) as f64);
+                    let w = (hi - lo).max(0.0);
+                    fweights.push(w);
+                    sum += w;
+                }
+                let mut weights = Vec::with_capacity(fweights.len());
+                let mut assigned = 0u32;
+                let last = fweights.len() - 1;
+                for (i, w) in fweights.into_iter().enumerate() {
+                    if i == last {
+                        weights.push(65536u32.saturating_sub(assigned));
+                    } else {
+                        let q = ((w / sum) * 65536.0).round() as u32;
+                        let q = q.min(65536u32.saturating_sub(assigned));
+                        weights.push(q);
+                        assigned += q;
+                    }
+                }
+                taps.push(HorizontalTap {
+                    start_sx: sx_start,
+                    weights,
+                });
+            }
+        } else {
+            // Linear interpolation for upsampling.
+            for dx in 0..dst_w {
+                let pos = if dst_w <= 1 {
+                    0.0
+                } else {
+                    (dx as f64) * ((src_w - 1) as f64) / ((dst_w - 1) as f64)
+                };
+                let sx0 = (pos.floor() as usize).min(src_w as usize - 1);
+                let sx1 = (sx0 + 1).min(src_w as usize - 1);
+                if sx0 == sx1 {
+                    taps.push(HorizontalTap {
+                        start_sx: sx0,
+                        weights: vec![65536],
+                    });
+                } else {
+                    let frac = (pos - sx0 as f64).clamp(0.0, 1.0);
+                    let w1 = (frac * 65536.0).round() as u32;
+                    let w0 = 65536 - w1;
+                    taps.push(HorizontalTap {
+                        start_sx: sx0,
+                        weights: vec![w0, w1],
+                    });
+                }
+            }
+        }
+        Self { src_w, dst_w, taps }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.src_w == self.dst_w
+    }
+
+    /// Resample one 16-bit RGB scanline (`src_w * 3` samples) into `out` (`dst_w * 3` samples).
+    pub fn resample_rgb16(&self, src: &[u16], out: &mut Vec<u16>) {
+        out.clear();
+        if self.src_w == self.dst_w {
+            out.extend_from_slice(src);
+            return;
+        }
+        out.reserve(self.dst_w as usize * 3);
+        for tap in &self.taps {
+            let mut r = 32768u64;
+            let mut g = 32768u64;
+            let mut b = 32768u64;
+            for (k, &w) in tap.weights.iter().enumerate() {
+                let off = (tap.start_sx + k) * 3;
+                let w = u64::from(w);
+                r += u64::from(src[off]) * w;
+                g += u64::from(src[off + 1]) * w;
+                b += u64::from(src[off + 2]) * w;
+            }
+            out.push((r >> 16).min(65535) as u16);
+            out.push((g >> 16).min(65535) as u16);
+            out.push((b >> 16).min(65535) as u16);
+        }
+    }
+}
+
 /// Constant-memory streaming vertical linear resampler for 16-bit RGB scanlines.
 ///
 /// Used when the hardware Y DPI differs from the requested Y DPI (e.g. TPU at 200 dpi
@@ -859,6 +983,98 @@ pub fn encode_jpeg_to_writer<W: Write>(
     encoder
         .encode(rgb_or_gray, w, h, color)
         .map_err(|e| format!("failed to encode JPEG: {e}"))
+}
+
+struct CountingWriter<W> {
+    inner: W,
+    written: usize,
+}
+
+impl<W: Write> CountingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, written: 0 }
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> Result<(), String> {
+        self.inner
+            .write_all(data)
+            .map_err(|e| format!("failed to write PDF output: {e}"))?;
+        self.written += data.len();
+        Ok(())
+    }
+}
+
+/// Wrap an already-encoded 8-bit JPEG (RGB or grayscale) inside a minimal, standards-compliant
+/// single-page PDF 1.4 document with physical `/MediaBox` dimensions derived from pixel size and DPI.
+pub fn encode_jpeg_pdf_to_writer<W: Write>(
+    writer: W,
+    jpeg_bytes: &[u8],
+    width_px: u32,
+    height_px: u32,
+    channels: u8,
+    x_dpi: u32,
+    y_dpi: u32,
+) -> Result<(), String> {
+    let color_space = match channels {
+        3 => "/DeviceRGB",
+        1 => "/DeviceGray",
+        other => return Err(format!("unsupported PDF JPEG channel count {other}")),
+    };
+    let w_pt = (width_px.max(1) as f64) * 72.0 / (x_dpi.max(1) as f64);
+    let h_pt = (height_px.max(1) as f64) * 72.0 / (y_dpi.max(1) as f64);
+
+    let mut out = CountingWriter::new(BufWriter::with_capacity(256 * 1024, writer));
+    // PDF 1.4 header + binary marker comment.
+    out.write_bytes(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n")?;
+
+    let mut offsets = [0usize; 6];
+
+    // 1: Catalog
+    offsets[1] = out.written;
+    out.write_bytes(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")?;
+
+    // 2: Pages
+    offsets[2] = out.written;
+    out.write_bytes(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")?;
+
+    // 3: Page
+    offsets[3] = out.written;
+    let page = format!(
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w_pt:.2} {h_pt:.2}] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+    );
+    out.write_bytes(page.as_bytes())?;
+
+    // 4: Image XObject (embedded JPEG via DCTDecode)
+    offsets[4] = out.written;
+    let img_header = format!(
+        "4 0 obj\n<< /Type /XObject /Subtype /Image /Width {width_px} /Height {height_px} /ColorSpace {color_space} /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+        jpeg_bytes.len()
+    );
+    out.write_bytes(img_header.as_bytes())?;
+    out.write_bytes(jpeg_bytes)?;
+    out.write_bytes(b"\nendstream\nendobj\n")?;
+
+    // 5: Page content stream placing /Im0 across the full MediaBox
+    offsets[5] = out.written;
+    let content = format!("q\n{w_pt:.2} 0 0 {h_pt:.2} 0 0 cm\n/Im0 Do\nQ\n");
+    let content_obj = format!(
+        "5 0 obj\n<< /Length {} >>\nstream\n{content}endstream\nendobj\n",
+        content.len()
+    );
+    out.write_bytes(content_obj.as_bytes())?;
+
+    // xref table (20 bytes per entry per PDF 1.4 §7.5.4)
+    let xref_offset = out.written;
+    out.write_bytes(b"xref\n0 6\n0000000000 65535 f \n")?;
+    for &off in &offsets[1..] {
+        let entry = format!("{off:010} 00000 n \n");
+        out.write_bytes(entry.as_bytes())?;
+    }
+    let trailer = format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n");
+    out.write_bytes(trailer.as_bytes())?;
+    out.inner
+        .flush()
+        .map_err(|e| format!("failed to flush PDF output: {e}"))
 }
 
 /// Unified scan output file encoder supporting all 5 formats in pure Rust.
@@ -1191,11 +1407,96 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert_eq!(emitted.len(), 20);
+        assert!(emitted.len() == 20);
         assert_eq!(emitted[0], (0, 0));
         assert_eq!(emitted[19], (19, 65535));
         for pair in emitted.windows(2) {
             assert!(pair[1].1 >= pair[0].1);
+        }
+    }
+
+    #[test]
+    fn horizontal_resampler_preserves_gradients_and_uniform_rows() {
+        // 400 -> 300 DPI ratio (40 -> 30 pixels): uniform row must stay exact, ramp must stay monotonic.
+        let resampler = HorizontalResampler::new(40, 30);
+        assert!(!resampler.is_identity());
+        let uniform = [12345u16, 40000, 60000].repeat(40);
+        let mut out = Vec::new();
+        resampler.resample_rgb16(&uniform, &mut out);
+        assert_eq!(out.len(), 30 * 3);
+        for px in out.as_chunks::<3>().0 {
+            assert_eq!(px, &[12345, 40000, 60000]);
+        }
+
+        let mut ramp = Vec::with_capacity(40 * 3);
+        for x in 0..40u32 {
+            let v = ((x * 65535) / 39) as u16;
+            ramp.extend_from_slice(&[v, v, v]);
+        }
+        resampler.resample_rgb16(&ramp, &mut out);
+        for pair in out.as_chunks::<3>().0.windows(2) {
+            assert!(pair[1][0] >= pair[0][0]);
+        }
+
+        // Identity resampler copies verbatim.
+        let id = HorizontalResampler::new(16, 16);
+        assert!(id.is_identity());
+        let sample = [100u16, 200, 300].repeat(16);
+        id.resample_rgb16(&sample, &mut out);
+        assert_eq!(out, sample);
+    }
+
+    #[test]
+    fn jpeg_pdf_wrapper_emits_valid_structure_and_exact_xref_offsets() {
+        let pixels = [200u8, 120, 40].repeat(16 * 8);
+        let mut jpeg = Vec::new();
+        encode_jpeg_to_writer(
+            &mut jpeg,
+            &pixels,
+            JpegOptions {
+                width: 16,
+                height: 8,
+                channels: 3,
+                quality: 85,
+                dpi: Some(300),
+                icc_profile: None,
+            },
+        )
+        .unwrap();
+
+        let mut pdf = Vec::new();
+        encode_jpeg_pdf_to_writer(&mut pdf, &jpeg, 16, 8, 3, 300, 300).unwrap();
+        assert!(pdf.starts_with(b"%PDF-1.4\n"));
+        assert!(pdf.ends_with(b"%%EOF\n"));
+        assert!(
+            pdf.windows(b"/Filter /DCTDecode".len())
+                .any(|w| w == b"/Filter /DCTDecode")
+        );
+        assert!(
+            pdf.windows(b"/ColorSpace /DeviceRGB".len())
+                .any(|w| w == b"/ColorSpace /DeviceRGB")
+        );
+        assert!(pdf.windows(jpeg.len()).any(|w| w == jpeg.as_slice()));
+
+        // Verify startxref points directly to "xref\n" and every object offset points to "<n> 0 obj\n".
+        let startxref_marker = b"startxref\n";
+        let startxref_pos = pdf
+            .windows(startxref_marker.len())
+            .rposition(|w| w == startxref_marker)
+            .unwrap();
+        let tail = std::str::from_utf8(&pdf[startxref_pos + startxref_marker.len()..]).unwrap();
+        let xref_off: usize = tail.lines().next().unwrap().parse().unwrap();
+        assert!(pdf[xref_off..].starts_with(b"xref\n0 6\n"));
+        let xref_block = std::str::from_utf8(&pdf[xref_off..startxref_pos]).unwrap();
+        let mut obj_lines = xref_block.lines().skip(3); // skip "xref", "0 6", "0000000000 65535 f "
+        for obj_num in 1..=5 {
+            let line = obj_lines.next().unwrap();
+            let off: usize = line[..10].parse().unwrap();
+            let expected = format!("{obj_num} 0 obj\n");
+            assert!(
+                pdf[off..].starts_with(expected.as_bytes()),
+                "object {obj_num} offset {off} mismatch"
+            );
         }
     }
 

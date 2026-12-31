@@ -5,7 +5,7 @@
 //! and writes scans, thumbnails, and bed previews without spawning any subprocesses.
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,24 +14,26 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use epson_v600::scan::{ScanName, ScanNameError};
 use epson_v600::scanner::{
-    ActivePass, Crop, Crops, FinishedPass, PassKind, PassOutcome, PassStage, PreviewInfo, PreviewStrip,
-    ScanArea, ScanSettings, ScannerStatus,
+    ActivePass, ColorCorrection, ColorSpace, Crop, Crops, Depth, FinishedPass, GammaCorrection, Mode,
+    PassKind, PassOutcome, PassStage, PreviewInfo, PreviewStrip, Rotation, ScanArea, ScanSettings,
+    ScannerStatus,
 };
 pub use epson_v600_imaging::pipeline::PreviewImage;
 use epson_v600_imaging::pipeline::{
-    CropPixelRect, PREVIEW_RESOLUTION, PreviewStore, build_hw_scan_config, crop_pixel_rect,
-    encode_strip_jpeg, resolution_dpi,
+    CropPixelRect, PREVIEW_RESOLUTION, PreviewStore, build_hw_scan_config, build_hw_scan_config_xy,
+    crop_pixel_rect, encode_strip_jpeg, resolution_dpi,
 };
 use esint_v600::driver::{ScanSetupStage, V600Driver};
 use esint_v600::usb::UsbTransport;
 
 use crate::EMBEDDED_FIRMWARE;
 use crate::archive::Archive;
+use crate::image::{ImageFormat, ImageMetadata, ImageSpec, StreamingImageWriter};
 use crate::imaging::{
-    ColorProcessor, JpegOptions, PREVIEW_MAX_SIDE, ROTATE_IN_MEMORY_LIMIT, RotatingScanEncoder,
-    ScanFileEncoder, StreamingRgbResizer, THUMBNAIL_MAX_SIDE, VerticalResampler, encode_jpeg_to_writer,
-    encode_mode_and_depth, encoded_bytes_per_pixel, fit_within_dimensions, format_extension, rotate_pixels,
-    rotated_dimensions, unpack_u16_le,
+    ColorProcessor, HorizontalResampler, JpegOptions, PREVIEW_MAX_SIDE, ROTATE_IN_MEMORY_LIMIT,
+    RotatingScanEncoder, ScanFileEncoder, StreamingRgbResizer, THUMBNAIL_MAX_SIDE, VerticalResampler,
+    encode_jpeg_pdf_to_writer, encode_jpeg_to_writer, encode_mode_and_depth, encoded_bytes_per_pixel,
+    fit_within_dimensions, format_extension, rotate_pixels, rotated_dimensions, unpack_u16_le,
 };
 use crate::usbfs::{UsbfsTransport, select_device};
 
@@ -52,6 +54,55 @@ type TransportOpener =
 type UsbPortResetter = Arc<dyn Fn(Duration) -> Result<(), String> + Send + Sync>;
 
 type PassCompletion = tokio::sync::oneshot::Receiver<Result<Vec<ScanName>, ScannerError>>;
+
+/// Output format for a direct streaming scan (used by AirScan / eSCL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamFormat {
+    Jpeg { quality: u8 },
+    Png,
+    Pdf { quality: u8 },
+}
+
+impl StreamFormat {
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Jpeg { .. } => "image/jpeg",
+            Self::Png => "image/png",
+            Self::Pdf { .. } => "application/pdf",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg { .. } => ".jpg",
+            Self::Png => ".png",
+            Self::Pdf { .. } => ".pdf",
+        }
+    }
+}
+
+/// Parameters for a single-region streaming scan pass (supports arbitrary target DPIs and PDF).
+#[derive(Debug, Clone)]
+pub struct StreamScanRequest {
+    pub area: ScanArea,
+    pub x_dpi: u32,
+    pub y_dpi: u32,
+    pub mode: Mode,
+    pub depth: Depth,
+    pub format: StreamFormat,
+    pub gamma_correction: GammaCorrection,
+    pub color_correction: ColorCorrection,
+    pub color_space: ColorSpace,
+    /// When set, the streamed output is also teed into the archive with a thumbnail.
+    pub archive: Option<Archive>,
+}
+
+/// Handle to a running streaming scan pass.
+pub struct StreamScanHandle {
+    pub pass_id: u64,
+    pub chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    pub done: tokio::sync::oneshot::Receiver<Result<(), ScannerError>>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ScannerConfig {
@@ -397,6 +448,175 @@ impl Scanner {
         };
         let _ = self.status_tx.send(status.clone());
         status
+    }
+
+    /// Request cancellation only if the currently active pass matches `pass_id`.
+    pub fn cancel_pass(&self, pass_id: u64) -> bool {
+        let status = {
+            let mut state = self.state.lock().expect("pass state mutex poisoned");
+            if let Some(running) = &mut state.running
+                && running.active.id == pass_id
+            {
+                running.cancel.store(true, Ordering::Relaxed);
+                running.active.stage = PassStage::Cancelling;
+                tracing::info!(pass_id, "cancellation requested for pass");
+                Some(state.snapshot())
+            } else {
+                None
+            }
+        };
+        if let Some(status) = status {
+            let _ = self.status_tx.send(status);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Starts a single-region streaming scan pass (supporting arbitrary DPIs and JPEG/PNG/PDF),
+    /// sharing the hardware lock and live progress broadcasts with the web UI.
+    pub fn start_stream_scan(&self, request: StreamScanRequest) -> Result<StreamScanHandle, ScannerError> {
+        let guard = self
+            .lock
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| ScannerError::Busy)?;
+
+        let (_hw_cfg, out_width, out_height) =
+            build_hw_scan_config_xy(request.area, request.x_dpi, request.y_dpi);
+        let (pv_w, pv_h) = fit_within_dimensions(out_width, out_height, PREVIEW_MAX_SIDE);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let crops = Crops::single(Crop::new(request.area, Rotation::Deg0));
+
+        let (active, initial_status) = {
+            let mut state = self.state.lock().expect("pass state mutex poisoned");
+            if state.running.is_some() {
+                return Err(ScannerError::Busy);
+            }
+            let id = state.next_id;
+            state.next_id += 1;
+            let active = ActivePass {
+                id,
+                kind: PassKind::Scan,
+                area: request.area,
+                crops,
+                stage: PassStage::Preparing,
+                lines_done: 0,
+                total_lines: out_height,
+                preview_width: pv_w,
+                preview_height: pv_h,
+            };
+            state.running = Some(RunningPass {
+                active: active.clone(),
+                cancel: Arc::clone(&cancel),
+                preview_rgb: Vec::with_capacity((pv_w as usize) * (pv_h as usize) * 3),
+                preview_rows_ready: 0,
+            });
+            (active, state.snapshot())
+        };
+        let _ = self.status_tx.send(initial_status);
+
+        let id = active.id;
+        let usb_timeout = self.config.usb_timeout;
+        let scan_timeout = self.config.scan_timeout;
+        let open_transport = Arc::clone(&self.open_transport);
+        let previews = Arc::clone(&self.previews);
+        let state = Arc::clone(&self.state);
+        let status_tx = self.status_tx.clone();
+        let updater = PassProgressUpdater {
+            id,
+            state: Arc::clone(&state),
+            cancel: Arc::clone(&cancel),
+            status_tx: status_tx.clone(),
+            strip_tx: self.strip_tx.clone(),
+        };
+
+        let (chunks_tx, chunks_rx) = tokio::sync::mpsc::channel(32);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let archive = request.archive.clone();
+
+        tokio::spawn(async move {
+            let tx_for_err = chunks_tx.clone();
+            let handle = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                execute_stream_pass_blocking(&request, usb_timeout, &open_transport, updater, chunks_tx)
+            });
+
+            let result = match tokio::time::timeout(scan_timeout, handle).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(join_err)) => Err(ScannerError::Driver(format!(
+                    "scanner worker panicked: {join_err}"
+                ))),
+                Err(_) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    Err(ScannerError::TimedOut(scan_timeout))
+                }
+            };
+
+            let (reply, outcome) = match result {
+                Ok(PassOutput {
+                    names,
+                    previews: new_previews,
+                }) => {
+                    previews.write().await.push_batch(new_previews);
+                    match (names.is_empty(), archive) {
+                        (false, Some(archive)) => {
+                            let mut scans = Vec::with_capacity(names.len());
+                            let mut archive_err = None;
+                            for name in &names {
+                                match archive.scan(name).await {
+                                    Ok(scan) => scans.push(scan),
+                                    Err(err) => {
+                                        archive_err = Some(err.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                            match archive_err {
+                                None => (Ok(()), PassOutcome::Scanned { scans }),
+                                Some(message) => (
+                                    Err(ScannerError::Driver(message.clone())),
+                                    PassOutcome::Failed { message },
+                                ),
+                            }
+                        }
+                        _ => (Ok(()), PassOutcome::Scanned { scans: Vec::new() }),
+                    }
+                }
+                Err(ScannerError::Cancelled) => {
+                    tracing::info!(pass_id = id, "streaming pass cancelled");
+                    let _ = tx_for_err.try_send(Err(ScannerError::Cancelled.to_string()));
+                    (Err(ScannerError::Cancelled), PassOutcome::Cancelled)
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    tracing::warn!(pass_id = id, error = %message, "streaming pass failed");
+                    let _ = tx_for_err.try_send(Err(message.clone()));
+                    (Err(err), PassOutcome::Failed { message })
+                }
+            };
+
+            let final_status = {
+                let mut state = state.lock().expect("pass state mutex poisoned");
+                if state.running.as_ref().is_some_and(|r| r.active.id == id) {
+                    state.running = None;
+                }
+                state.last = Some(FinishedPass {
+                    id,
+                    kind: PassKind::Scan,
+                    outcome,
+                });
+                state.snapshot()
+            };
+            let _ = status_tx.send(final_status);
+            let _ = done_tx.send(reply);
+        });
+
+        Ok(StreamScanHandle {
+            pass_id: id,
+            chunks: chunks_rx,
+            done: done_rx,
+        })
     }
 
     /// Starts a scan pass in the background and returns immediately with its [`ActivePass`].
@@ -1078,6 +1298,586 @@ fn execute_pass_blocking(
     tracing::info!(previews = stored_previews.len(), "updated in-memory previews");
     Ok(PassOutput {
         names: Vec::new(),
+        previews: stored_previews,
+    })
+}
+
+/// Chunked `std::io::Write` adapter forwarding bytes over a bounded tokio `mpsc` channel.
+/// Sets `cancel` if the downstream HTTP receiver disconnects.
+struct ChannelWriter {
+    tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+    cancel: Arc<AtomicBool>,
+    buf: Vec<u8>,
+}
+
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+impl ChannelWriter {
+    fn new(tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            tx,
+            cancel,
+            buf: Vec::with_capacity(STREAM_CHUNK_SIZE),
+        }
+    }
+
+    fn flush_buf(&mut self) -> io::Result<()> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(STREAM_CHUNK_SIZE));
+        self.tx.blocking_send(Ok(chunk)).map_err(|_| {
+            self.cancel.store(true, Ordering::Relaxed);
+            io::Error::new(io::ErrorKind::BrokenPipe, "stream receiver disconnected")
+        })
+    }
+}
+
+impl Write for ChannelWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut remaining = data;
+        while !remaining.is_empty() {
+            let space = STREAM_CHUNK_SIZE - self.buf.len();
+            let take = remaining.len().min(space);
+            self.buf.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.buf.len() >= STREAM_CHUNK_SIZE {
+                self.flush_buf()?;
+            }
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_buf()
+    }
+}
+
+impl Drop for ChannelWriter {
+    fn drop(&mut self) {
+        if !self.cancel.load(Ordering::Relaxed) {
+            let _ = self.flush_buf();
+        }
+    }
+}
+
+/// Tees writes to the live HTTP stream and an optional staging archive file.
+struct TeeWriter {
+    stream: ChannelWriter,
+    file: Option<io::BufWriter<File>>,
+}
+
+impl Write for TeeWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.write_all(buf)?;
+        if let Some(file) = &mut self.file {
+            file.write_all(buf)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()?;
+        if let Some(file) = &mut self.file {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+enum StreamImageEncoder {
+    Png(StreamingImageWriter<TeeWriter>),
+    Jpeg {
+        writer: TeeWriter,
+        width: u32,
+        height: u32,
+        channels: u8,
+        input_depth: Depth,
+        dpi: u32,
+        quality: u8,
+        icc_profile: Option<&'static [u8]>,
+        pixels8: Vec<u8>,
+    },
+    Pdf {
+        writer: TeeWriter,
+        width: u32,
+        height: u32,
+        channels: u8,
+        input_depth: Depth,
+        x_dpi: u32,
+        y_dpi: u32,
+        quality: u8,
+        icc_profile: Option<&'static [u8]>,
+        pixels8: Vec<u8>,
+    },
+}
+
+impl StreamImageEncoder {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        writer: TeeWriter,
+        format: StreamFormat,
+        mode: Mode,
+        depth: Depth,
+        width: u32,
+        height: u32,
+        x_dpi: u32,
+        y_dpi: u32,
+        now: DateTime<Utc>,
+        icc_profile: Option<&'static [u8]>,
+    ) -> Result<Self, String> {
+        let channels = match mode {
+            Mode::Color => 3,
+            Mode::Gray | Mode::Binary => 1,
+        };
+        match format {
+            StreamFormat::Png => {
+                let bit_depth = match depth {
+                    Depth::Bits8 => 8,
+                    Depth::Bits16 => 16,
+                };
+                let spec = ImageSpec {
+                    width,
+                    height,
+                    channels,
+                    bit_depth,
+                    x_dpi,
+                    y_dpi,
+                };
+                let date_time = now.format("%Y:%m:%d %H:%M:%S").to_string();
+                let meta = ImageMetadata {
+                    make: Some("Epson"),
+                    model: Some("Perfection V600 Photo"),
+                    software: Some("Epson V600 Scanner Appliance"),
+                    date_time: Some(&date_time),
+                    icc_profile,
+                };
+                Ok(Self::Png(StreamingImageWriter::new_with_metadata(
+                    ImageFormat::Png,
+                    writer,
+                    spec,
+                    meta,
+                )?))
+            }
+            StreamFormat::Jpeg { quality } => {
+                let _ =
+                    u16::try_from(width).map_err(|_| format!("JPEG width {width} exceeds maximum 65535"))?;
+                let _ = u16::try_from(height)
+                    .map_err(|_| format!("JPEG height {height} exceeds maximum 65535"))?;
+                let cap = (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(channels as usize);
+                Ok(Self::Jpeg {
+                    writer,
+                    width,
+                    height,
+                    channels,
+                    input_depth: depth,
+                    dpi: x_dpi.min(y_dpi),
+                    quality,
+                    icc_profile,
+                    pixels8: Vec::with_capacity(cap),
+                })
+            }
+            StreamFormat::Pdf { quality } => {
+                let _ = u16::try_from(width)
+                    .map_err(|_| format!("PDF JPEG width {width} exceeds maximum 65535"))?;
+                let _ = u16::try_from(height)
+                    .map_err(|_| format!("PDF JPEG height {height} exceeds maximum 65535"))?;
+                let cap = (width as usize)
+                    .saturating_mul(height as usize)
+                    .saturating_mul(channels as usize);
+                Ok(Self::Pdf {
+                    writer,
+                    width,
+                    height,
+                    channels,
+                    input_depth: depth,
+                    x_dpi,
+                    y_dpi,
+                    quality,
+                    icc_profile,
+                    pixels8: Vec::with_capacity(cap),
+                })
+            }
+        }
+    }
+
+    fn write_row(&mut self, row: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Png(w) => w.write_row(row),
+            Self::Jpeg {
+                input_depth, pixels8, ..
+            }
+            | Self::Pdf {
+                input_depth, pixels8, ..
+            } => {
+                match input_depth {
+                    Depth::Bits8 => pixels8.extend_from_slice(row),
+                    Depth::Bits16 => {
+                        for pair in row.as_chunks::<2>().0 {
+                            pixels8.push(pair[1]);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(self) -> Result<(), String> {
+        match self {
+            Self::Png(w) => w.finish(),
+            Self::Jpeg {
+                mut writer,
+                width,
+                height,
+                channels,
+                dpi,
+                quality,
+                icc_profile,
+                pixels8,
+                ..
+            } => {
+                encode_jpeg_to_writer(
+                    &mut writer,
+                    &pixels8,
+                    JpegOptions {
+                        width,
+                        height,
+                        channels,
+                        quality,
+                        dpi: u16::try_from(dpi).ok(),
+                        icc_profile,
+                    },
+                )?;
+                writer
+                    .flush()
+                    .map_err(|e| format!("failed to flush JPEG stream: {e}"))
+            }
+            Self::Pdf {
+                mut writer,
+                width,
+                height,
+                channels,
+                x_dpi,
+                y_dpi,
+                quality,
+                icc_profile,
+                pixels8,
+                ..
+            } => {
+                let mut jpeg = Vec::new();
+                encode_jpeg_to_writer(
+                    &mut jpeg,
+                    &pixels8,
+                    JpegOptions {
+                        width,
+                        height,
+                        channels,
+                        quality,
+                        dpi: u16::try_from(x_dpi.min(y_dpi)).ok(),
+                        icc_profile,
+                    },
+                )?;
+                encode_jpeg_pdf_to_writer(&mut writer, &jpeg, width, height, channels, x_dpi, y_dpi)?;
+                writer
+                    .flush()
+                    .map_err(|e| format!("failed to flush PDF stream: {e}"))
+            }
+        }
+    }
+}
+
+fn execute_stream_pass_blocking(
+    req: &StreamScanRequest,
+    usb_timeout: Duration,
+    open_transport: &TransportOpener,
+    updater: PassProgressUpdater,
+    chunks_tx: tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+) -> Result<PassOutput, ScannerError> {
+    if updater.is_cancelled() {
+        return Err(ScannerError::Cancelled);
+    }
+
+    let now = Utc::now();
+    let (hw_cfg, out_width, out_height) = build_hw_scan_config_xy(req.area, req.x_dpi, req.y_dpi);
+    let color = ColorProcessor::new(
+        req.area.source(),
+        req.gamma_correction,
+        req.color_correction,
+        req.color_space,
+    )
+    .map_err(ScannerError::Driver)?;
+
+    tracing::info!(
+        source = %req.area.source(),
+        target_dpi = %format!("{}x{}", req.x_dpi, req.y_dpi),
+        hw_dpi = %format!("{}x{}", hw_cfg.x_dpi, hw_cfg.y_dpi),
+        size = %format!("{out_width}x{out_height}"),
+        mode = %req.mode,
+        depth = %req.depth,
+        mime = req.format.mime_type(),
+        "starting native V600 streaming scan"
+    );
+
+    let transport = open_transport(usb_timeout, Arc::clone(&updater.cancel)).map_err(|err| {
+        if updater.is_cancelled() {
+            ScannerError::Cancelled
+        } else {
+            ScannerError::Driver(err)
+        }
+    })?;
+    if updater.is_cancelled() {
+        return Err(ScannerError::Cancelled);
+    }
+    let mut driver = V600Driver::open(transport, EMBEDDED_FIRMWARE).map_err(|err| {
+        if updater.is_cancelled() {
+            ScannerError::Cancelled
+        } else {
+            ScannerError::Driver(err)
+        }
+    })?;
+    let mut session = driver
+        .start_scan_with_hooks(
+            &hw_cfg,
+            |stage| {
+                updater.set_stage(match stage {
+                    ScanSetupStage::Preparing => PassStage::Preparing,
+                    ScanSetupStage::WarmingUp => PassStage::WarmingUp,
+                    ScanSetupStage::Calibrating => PassStage::Calibrating,
+                });
+            },
+            || updater.is_cancelled(),
+        )
+        .map_err(|err| {
+            if updater.is_cancelled() {
+                ScannerError::Cancelled
+            } else {
+                ScannerError::Driver(err)
+            }
+        })?;
+
+    if updater.is_cancelled() {
+        let _ = session.cancel();
+        return Err(ScannerError::Cancelled);
+    }
+
+    updater.set_stage(PassStage::Scanning);
+
+    let archive_staging = if let Some(archive) = &req.archive {
+        fs::create_dir_all(archive.scans_dir())?;
+        fs::create_dir_all(archive.thumbnails_dir())?;
+        let img_guard = staging_file(&archive.scans_dir().join(".staging"), "airscan")?;
+        let thumb_guard = staging_file(&archive.thumbnails_dir().join(".staging"), "thumb")?;
+        let img_file = File::create(img_guard.path())?;
+        Some((
+            archive.clone(),
+            img_guard,
+            thumb_guard,
+            io::BufWriter::with_capacity(256 * 1024, img_file),
+            StreamingRgbResizer::fit_within(out_width, out_height, THUMBNAIL_MAX_SIDE),
+        ))
+    } else {
+        None
+    };
+
+    let (archive_info, tee_file, mut thumb_resizer) = match archive_staging {
+        Some((archive, img_guard, thumb_guard, file, thumb)) => {
+            (Some((archive, img_guard, thumb_guard)), Some(file), Some(thumb))
+        }
+        None => (None, None, None),
+    };
+
+    let tee = TeeWriter {
+        stream: ChannelWriter::new(chunks_tx, Arc::clone(&updater.cancel)),
+        file: tee_file,
+    };
+
+    let mut encoder = StreamImageEncoder::new(
+        tee,
+        req.format,
+        req.mode,
+        req.depth,
+        out_width,
+        out_height,
+        req.x_dpi,
+        req.y_dpi,
+        now,
+        color.output_icc(),
+    )
+    .map_err(ScannerError::Driver)?;
+
+    let (pv_w, pv_h) = fit_within_dimensions(out_width, out_height, PREVIEW_MAX_SIDE);
+    let mut preview_resizer = StreamingRgbResizer::new(out_width, out_height, pv_w, pv_h);
+    let horizontal = HorizontalResampler::new(hw_cfg.width, out_width);
+    let mut vertical = VerticalResampler::new(hw_cfg.height, out_height);
+
+    let mut raw_u16 = Vec::with_capacity(hw_cfg.width as usize * 3);
+    let mut icc_scratch = Vec::with_capacity(hw_cfg.width as usize * 3);
+    let mut horiz_u16 = Vec::with_capacity(out_width as usize * 3);
+    let mut row_bytes = Vec::new();
+    let mut row_rgb8 = Vec::with_capacity(out_width as usize * 3);
+
+    let mut hw_y: u32 = 0;
+    let mut last_progress_at: Option<Instant> = None;
+    let mut last_strip_at: Option<Instant> = None;
+    let mut last_strip_y: u32 = 0;
+
+    loop {
+        if updater.is_cancelled() {
+            let _ = session.cancel();
+            return Err(ScannerError::Cancelled);
+        }
+        let Some(raw_line) = session.next_line().map_err(|err| {
+            if updater.is_cancelled() {
+                ScannerError::Cancelled
+            } else {
+                ScannerError::Driver(err)
+            }
+        })?
+        else {
+            break;
+        };
+        if updater.is_cancelled() {
+            let _ = session.cancel();
+            return Err(ScannerError::Cancelled);
+        }
+
+        unpack_u16_le(&raw_line, &mut raw_u16);
+        color
+            .process_rgb16(&mut raw_u16, &mut icc_scratch)
+            .map_err(ScannerError::Driver)?;
+
+        let row_for_vertical: &[u16] = if horizontal.is_identity() {
+            &raw_u16
+        } else {
+            horizontal.resample_rgb16(&raw_u16, &mut horiz_u16);
+            &horiz_u16
+        };
+
+        vertical.push_row(
+            hw_y,
+            row_for_vertical,
+            |out_y, rgb16| -> Result<(), ScannerError> {
+                encode_mode_and_depth(rgb16, req.mode, req.depth, &mut row_bytes, &mut row_rgb8);
+                preview_resizer.push_rgb8_row(out_y, &row_rgb8);
+                if let Some(thumb) = &mut thumb_resizer {
+                    thumb.push_rgb8_row(out_y, &row_rgb8);
+                }
+                encoder.write_row(&row_bytes).map_err(|err| {
+                    if updater.is_cancelled() {
+                        ScannerError::Cancelled
+                    } else {
+                        ScannerError::Driver(err)
+                    }
+                })?;
+
+                let lines_done = out_y + 1;
+                let finished_lines = lines_done >= out_height;
+                if finished_lines || last_progress_at.is_none_or(|t| t.elapsed() >= PROGRESS_UPDATE_INTERVAL)
+                {
+                    updater.set_lines_done(lines_done);
+                    last_progress_at = Some(Instant::now());
+                }
+
+                let ready_rows = preview_resizer.ready_rows(lines_done);
+                if ready_rows > last_strip_y
+                    && (finished_lines
+                        || last_strip_at.is_none_or(|t| t.elapsed() >= PROGRESSIVE_STRIP_INTERVAL))
+                {
+                    let strip_h = ready_rows - last_strip_y;
+                    let strip_rgb = preview_resizer.snapshot_row_range_rgb8(last_strip_y, ready_rows);
+                    let mut jpeg = Vec::new();
+                    if encode_jpeg_to_writer(
+                        &mut jpeg,
+                        &strip_rgb,
+                        JpegOptions {
+                            width: pv_w,
+                            height: strip_h,
+                            channels: 3,
+                            quality: 75,
+                            dpi: None,
+                            icc_profile: None,
+                        },
+                    )
+                    .is_ok()
+                    {
+                        updater.publish_strip(last_strip_y, strip_h, pv_w, pv_h, &strip_rgb, jpeg);
+                        last_strip_y = ready_rows;
+                        last_strip_at = Some(Instant::now());
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        hw_y += 1;
+    }
+
+    drop(session);
+    drop(driver);
+
+    if updater.is_cancelled() {
+        return Err(ScannerError::Cancelled);
+    }
+
+    updater.set_lines_done(out_height);
+    updater.set_stage(PassStage::Saving);
+
+    encoder.finish().map_err(|err| {
+        if updater.is_cancelled() {
+            ScannerError::Cancelled
+        } else {
+            ScannerError::Driver(err)
+        }
+    })?;
+
+    let preview_rgb = preview_resizer.finish_rgb8();
+    let mut preview_jpeg = Vec::new();
+    encode_jpeg_to_writer(
+        &mut preview_jpeg,
+        &preview_rgb,
+        JpegOptions {
+            width: pv_w,
+            height: pv_h,
+            channels: 3,
+            quality: 85,
+            dpi: None,
+            icc_profile: color.output_icc(),
+        },
+    )
+    .map_err(ScannerError::Driver)?;
+    let stored_previews = vec![(req.area, preview_jpeg)];
+
+    let mut names = Vec::new();
+    if let (Some((archive, img_guard, thumb_guard)), Some(thumb)) = (archive_info, thumb_resizer) {
+        let tw = thumb.dst_width();
+        let th = thumb.dst_height();
+        let thumb_rgb = thumb.finish_rgb8();
+        {
+            let thumb_file = File::create(thumb_guard.path())?;
+            encode_jpeg_to_writer(
+                thumb_file,
+                &thumb_rgb,
+                JpegOptions {
+                    width: tw,
+                    height: th,
+                    channels: 3,
+                    quality: 85,
+                    dpi: None,
+                    icc_profile: color.output_icc(),
+                },
+            )
+            .map_err(ScannerError::Driver)?;
+        }
+        names = pick_unique_scan_names(archive.scans_dir(), now, req.format.extension(), 1)?;
+        thumb_guard.commit(&archive.thumbnails_dir().join(names[0].as_str()))?;
+        img_guard.commit(&archive.scans_dir().join(names[0].as_str()))?;
+        tracing::info!(scan = %names[0], "archived AirScan scan and thumbnail");
+    }
+
+    Ok(PassOutput {
+        names,
         previews: stored_previews,
     })
 }

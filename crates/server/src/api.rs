@@ -15,6 +15,7 @@ use tokio_util::io::ReaderStream;
 use tower_http::trace::TraceLayer;
 
 use crate::archive::{Archive, ArchiveError};
+use crate::escl::EsclState;
 use crate::scanner::{Scanner, ScannerError};
 
 const DOCUMENT: &str = concat!(
@@ -116,6 +117,7 @@ pub fn write_github_pages_bundle(dir: &std::path::Path) -> std::io::Result<()> {
 pub struct Appliance {
     pub archive: Archive,
     pub scanner: Scanner,
+    pub escl: EsclState,
 }
 
 /// Why a request was not carried out. The response body is the reason, as plain text.
@@ -140,7 +142,7 @@ impl IntoResponse for ApiError {
 }
 
 pub fn router(appliance: Arc<Appliance>) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/", get(web_ui))
         .route("/api/v1/scans", get(scans).post(scan))
         .route("/api/v1/scans/{name}", get(download).put(rename).delete(remove))
@@ -153,9 +155,11 @@ pub fn router(appliance: Arc<Appliance>) -> Router {
         .route("/api/v1/previews/{id}", get(preview_by_id))
         .route("/api/v1/pass", get(pass_status).delete(cancel_pass))
         .route("/api/v1/pass/ws", get(pass_ws))
-        .route("/api/v1/scanner/reset", post(reset_scanner))
-        .layer(TraceLayer::new_for_http())
-        .with_state(appliance)
+        .route("/api/v1/scanner/reset", post(reset_scanner));
+    if appliance.escl.config.enabled {
+        router = router.merge(crate::escl::router(Arc::clone(&appliance)));
+    }
+    router.layer(TraceLayer::new_for_http()).with_state(appliance)
 }
 
 async fn web_ui() -> impl IntoResponse {
@@ -437,6 +441,7 @@ mod tests {
                 usb_timeout: Duration::from_secs(5),
                 scan_timeout: Duration::from_secs(5),
             }),
+            escl: EsclState::new(crate::escl::AirScanConfig::default()),
         });
 
         let status_resp = pass_status(State(Arc::clone(&appliance))).await;
@@ -502,6 +507,7 @@ mod tests {
         let appliance = Arc::new(Appliance {
             archive: Archive::new(dir.path().join("scans"), dir.path().join("thumbnails")),
             scanner,
+            escl: EsclState::new(crate::escl::AirScanConfig::default()),
         });
         let resp = preview_image(State(Arc::clone(&appliance))).await;
         assert_eq!(resp.status(), StatusCode::OK);

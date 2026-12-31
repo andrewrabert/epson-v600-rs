@@ -10,7 +10,9 @@ epson-v600 = { workspace = true }
 epson-v600-imaging = { workspace = true }
 esint-v600 = { workspace = true }
 axum = { version = "0.8", features = ["ws"] }
+mdns-sd = "0.23"
 mime_guess = "2"
+roxmltree = "0.21"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

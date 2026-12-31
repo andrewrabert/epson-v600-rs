@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use epson_v600_server::image::{ImageFormat, ImageSpec, StreamingImageWriter};
 use epson_v600_server::usbfs::{UsbfsTransport, discover_v600_devices, select_device};
-use epson_v600_server::{EMBEDDED_FIRMWARE, LogLevel, ServerOptions};
+use epson_v600_server::{AirScanConfig, EMBEDDED_FIRMWARE, LogLevel, ServerOptions};
 use esint_v600::driver::{
     ColorMode, FBF_MAX_HEIGHT_IN, FBF_MAX_WIDTH_IN, FbfLamp, GammaConfig, LampCommand, LampPower,
     ManualExposure, ScanConfig, ScanSource, TPU_MAX_HEIGHT_IN, TPU_MAX_WIDTH_IN, V600Driver,
@@ -98,6 +98,26 @@ enum Command {
         /// Server log verbosity
         #[arg(long, value_enum, default_value_t = LogLevelArg::Info)]
         log_level: LogLevelArg,
+
+        /// Disable AirScan / eSCL endpoints and mDNS discovery
+        #[arg(long)]
+        no_airscan: bool,
+
+        /// Display name advertised over AirScan / eSCL for the flatbed scanner
+        #[arg(long, default_value = "Epson Perfection V600 Photo")]
+        airscan_name: String,
+
+        /// Also advertise a second virtual AirScan scanner for the Transparency Unit (/eSCL-tpu)
+        #[arg(long)]
+        airscan_tpu: bool,
+
+        /// Display name advertised for the optional Transparency Unit AirScan service
+        #[arg(long, default_value = "Epson Perfection V600 Photo (Film)")]
+        airscan_tpu_name: String,
+
+        /// Also save scans performed over AirScan into the archive alongside web UI scans
+        #[arg(long)]
+        airscan_archive: bool,
     },
 
     /// Run the native desktop UI window
@@ -2201,7 +2221,21 @@ fn run() -> Result<ExitCode, String> {
             thumbnails,
             scan_timeout,
             log_level,
+            no_airscan,
+            airscan_name,
+            airscan_tpu,
+            airscan_tpu_name,
+            airscan_archive,
         } => {
+            let airscan = AirScanConfig {
+                enabled: !*no_airscan,
+                name: airscan_name.clone(),
+                advertise_tpu: *airscan_tpu,
+                tpu_name: airscan_tpu_name.clone(),
+                archive_scans: *airscan_archive,
+                ..AirScanConfig::default()
+            };
+
             epson_v600_server::run(ServerOptions {
                 host: *host,
                 port: *port,
@@ -2211,6 +2245,7 @@ fn run() -> Result<ExitCode, String> {
                 usb_timeout: Duration::from_secs(cli.timeout),
                 scan_timeout: Duration::from_secs(*scan_timeout),
                 log_level: (*log_level).into(),
+                airscan,
             })
             .map_err(|e| e.to_string())?;
             return Ok(ExitCode::SUCCESS);

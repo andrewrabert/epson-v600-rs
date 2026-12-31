@@ -88,23 +88,41 @@ pub fn resolution_dpi(resolution: Resolution) -> u32 {
     }
 }
 
-/// Map a physical [`ScanArea`] + target DPI to a hardware [`ScanConfig`] and desired output height.
+/// Pick the smallest native hardware `(x_dpi, y_dpi)` greater than or equal to
+/// `(target_x_dpi, target_y_dpi)` for `hw_source`, falling back to the maximum supported DPI.
+pub fn select_hw_dpis(hw_source: ScanSource, target_x_dpi: u32, target_y_dpi: u32) -> (u32, u32) {
+    let x_dpis = hw_source.supported_x_dpis(false);
+    let y_dpis = hw_source.supported_y_dpis(false);
+    let hw_x = x_dpis
+        .iter()
+        .copied()
+        .find(|&d| d >= target_x_dpi)
+        .or_else(|| x_dpis.last().copied())
+        .unwrap_or(200);
+    let hw_y = y_dpis
+        .iter()
+        .copied()
+        .find(|&d| d >= target_y_dpi)
+        .or_else(|| y_dpis.last().copied())
+        .unwrap_or(200);
+    (hw_x, hw_y)
+}
+
+/// Map a physical [`ScanArea`] + arbitrary target `(target_x_dpi, target_y_dpi)` to a native
+/// hardware [`ScanConfig`] and desired output `(out_width, out_height)` in pixels.
 ///
 /// The hardware always captures 16-bit linear RGB so gamma, ICC color management,
-/// and Gray/Binary conversion happen in full 16-bit precision.
-pub fn build_hw_scan_config(area: ScanArea, target_dpi: u32) -> (ScanConfig, u32) {
+/// horizontal/vertical resampling, and Gray/Binary conversion happen in full 16-bit precision.
+pub fn build_hw_scan_config_xy(
+    area: ScanArea,
+    target_x_dpi: u32,
+    target_y_dpi: u32,
+) -> (ScanConfig, u32, u32) {
     let hw_source = match area.source() {
         Source::Flatbed => ScanSource::Flatbed,
         Source::TransparencyUnit => ScanSource::TpuPositive,
     };
-    // The V600 TPU hardware supports 200 dpi X, but its closest Y DPI is 240.
-    // Scan at 200×240 and resample vertically to 200 dpi in software.
-    let hw_x_dpi = target_dpi;
-    let hw_y_dpi = if hw_source.is_tpu() && target_dpi == 200 {
-        240
-    } else {
-        target_dpi
-    };
+    let (hw_x_dpi, hw_y_dpi) = select_hw_dpis(hw_source, target_x_dpi, target_y_dpi);
 
     let (max_w_in, max_h_in) = hw_source.max_area_inches();
     let max_w_px = (max_w_in * hw_x_dpi as f64).floor() as u32;
@@ -119,10 +137,15 @@ pub fn build_hw_scan_config(area: ScanArea, target_dpi: u32) -> (ScanConfig, u32
         .max(1)
         .min(max_h_px - y_offset);
 
-    let out_height = if hw_y_dpi == target_dpi {
+    let out_width = if hw_x_dpi == target_x_dpi {
+        width
+    } else {
+        (((area.width() / 25.4) * target_x_dpi as f64).round() as u32).max(1)
+    };
+    let out_height = if hw_y_dpi == target_y_dpi {
         hw_height
     } else {
-        (((area.height() / 25.4) * target_dpi as f64).round() as u32).max(1)
+        (((area.height() / 25.4) * target_y_dpi as f64).round() as u32).max(1)
     };
 
     let cfg = ScanConfig {
@@ -141,6 +164,16 @@ pub fn build_hw_scan_config(area: ScanArea, target_dpi: u32) -> (ScanConfig, u32
         },
         ..ScanConfig::default()
     };
+    (cfg, out_width, out_height)
+}
+
+/// Map a physical [`ScanArea`] + symmetric target DPI to a hardware [`ScanConfig`] and desired
+/// output height.
+///
+/// The hardware always captures 16-bit linear RGB so gamma, ICC color management,
+/// and Gray/Binary conversion happen in full 16-bit precision.
+pub fn build_hw_scan_config(area: ScanArea, target_dpi: u32) -> (ScanConfig, u32) {
+    let (cfg, _out_width, out_height) = build_hw_scan_config_xy(area, target_dpi, target_dpi);
     (cfg, out_height)
 }
 
@@ -214,4 +247,34 @@ pub fn encode_strip_jpeg(
         height,
         jpeg,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_hw_dpis_maps_airscan_resolutions_for_flatbed_and_tpu() {
+        assert_eq!(select_hw_dpis(ScanSource::Flatbed, 75, 75), (200, 200));
+        assert_eq!(select_hw_dpis(ScanSource::Flatbed, 150, 150), (200, 200));
+        assert_eq!(select_hw_dpis(ScanSource::Flatbed, 200, 200), (200, 200));
+        assert_eq!(select_hw_dpis(ScanSource::Flatbed, 300, 300), (400, 320));
+        assert_eq!(select_hw_dpis(ScanSource::Flatbed, 600, 600), (600, 600));
+        assert_eq!(select_hw_dpis(ScanSource::Flatbed, 1200, 1200), (1200, 1200));
+
+        assert_eq!(select_hw_dpis(ScanSource::TpuPositive, 100, 100), (100, 120));
+        assert_eq!(select_hw_dpis(ScanSource::TpuPositive, 200, 200), (200, 240));
+        assert_eq!(select_hw_dpis(ScanSource::TpuPositive, 300, 300), (300, 320));
+        assert_eq!(select_hw_dpis(ScanSource::TpuPositive, 600, 600), (600, 800));
+        assert_eq!(select_hw_dpis(ScanSource::TpuPositive, 1200, 1200), (1200, 1200));
+    }
+
+    #[test]
+    fn build_hw_scan_config_xy_computes_resampled_output_dimensions() {
+        let area = ScanArea::clamped(Source::Flatbed, 0.0, 0.0, 25.4, 25.4); // 1×1 inch
+        let (cfg, out_w, out_h) = build_hw_scan_config_xy(area, 300, 300);
+        assert_eq!((cfg.x_dpi, cfg.y_dpi), (400, 320));
+        assert_eq!((cfg.width, cfg.height), (400, 320));
+        assert_eq!((out_w, out_h), (300, 300));
+    }
 }
