@@ -16,6 +16,8 @@ fn main() {
     let domain_dir = workspace_root.join("crates/epson-v600");
     let driver_dir = workspace_root.join("crates/esint-v600");
     let imaging_dir = workspace_root.join("crates/imaging");
+    let fw_dir = workspace_root.join("crates/v600-fw");
+    let s1c33_dir = workspace_root.join("crates/s1c33");
     let blobs_dir = workspace_root.join("blobs");
 
     watch_path(&workspace_root.join("Cargo.lock"));
@@ -27,8 +29,12 @@ fn main() {
     watch_path(&driver_dir.join("Cargo.toml"));
     watch_dir_recursive(&driver_dir.join("src"));
     watch_path(&imaging_dir.join("Cargo.toml"));
+    watch_path(&imaging_dir.join("build.rs"));
     watch_dir_recursive(&imaging_dir.join("src"));
-    watch_path(&blobs_dir.join("esfwA1.bin"));
+    watch_path(&fw_dir.join("Cargo.toml"));
+    watch_dir_recursive(&fw_dir.join("src"));
+    watch_path(&s1c33_dir.join("Cargo.toml"));
+    watch_dir_recursive(&s1c33_dir.join("src"));
     watch_dir_recursive(&blobs_dir.join("icc"));
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set"));

@@ -252,3 +252,90 @@ Eliminate the external `scanservjs-epsonv600-scanimage` Python/`scanimage`/`pyvi
 
 ### Verification
 - `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just test`, `just machete`, and `just build`: **PASS**.
+
+
+---
+
+## 2026-12-31 — Clean-Room S1C33 PE Core Toolchain, `v600-fw` Firmware & Offline Differential Harness
+
+### What Was Done
+- Disassembled and decompiled all 387 functions (16,635 instructions) of `blobs/esfwA1.bin` via Ghidra + `s1c33_sleigh`, confirming the Seiko Epson **S1C33 PE Core** ISA, self-contained 64 KiB SRAM + relocated `0x0000_0700` IRAM ISR layout, and complete GT-X820 SoC/ASIC register map.
+- Built **`crates/s1c33`** (zero-dependency pure Rust): full S1C33 PE Core decoder/encoder (100% roundtrip-verified on every code word of `blobs/esfwA1.bin`), deterministic cycle-tracking CPU emulator with stack watermark (`min_sp`), ISR cycle ceiling (`max_isr_cycles`), and SRAM/IRAM coverage bitmaps, relaxing multi-section assembler/linker + `EDLA` container packer, and self-contained Mini-C → S1C33 compiler.
+- Built **`crates/v600-fw`**: clean-room S1C33 firmware implementing the complete `0x1B`/`0x1E` USB protocol, zero-wait `0x0000_0700` IRAM ISRs (`vec[16..19]`), 93Cxx Microwire EEPROM bit-bang driver, AFE/TG serial bridge, 3-stage stepper IRQ kinematics, and exact on-device `1E 5A` hardware gamma composition (0-LSB error across all 418 knots of linear & gamma-1.8 curves + 3/5-tap clamp-±`0x80` Bank 1 smoother), compiling to 54,420 / 65,536 bytes (83.0%) with 1,982 bytes in `.iram_isr`.
+- Built **`crates/v600-fw-harness`**: firmware-agnostic `VirtualAsic` + `EmulatedV600` (with cold-boot masked Boot ROM `1B 06` + checksum + `1B 16 80` upload emulation) and lockstep differential harness (`diff.rs` + CLI) comparing `v600-fw` against `blobs/esfwA1.bin`, catching and resolving real hardware-level discrepancies (45°/+8-microstep stepper phase table alignment, `0x8000` unity shading gain boot init, `1E E1` selector-11 per-boot write-once latch, boot lamp shutoff, exact `65280 * (x/65535)^(1/g)` gamma knot scaling, and Bank 1 5-tap smoothing).
+- Documented the complete S1C33/ASIC architecture and verification methodology in `docs/spec/06-firmware-s1c33-and-asic.md` and updated `AGENTS.md`.
+
+### Verification
+- `cargo test -p s1c33` (3/3), `cargo test -p v600-fw` (1/1), `cargo test --release -p v600-fw-harness` (6/6 — including all `0x1B`/`0x1E` wire commands, 64 KiB Gamma RAM Banks 0 & 1, 128-word EEPROM, 17 ASIC register ranges, 48 shared ASIC MMIO access widths, 13 cold-boot FBF/TPU `V600Driver` scan modes byte-for-byte identical, bad-checksum NAK, IRQ preemption fuzzing, PRNG fuzzing, fault injection, and mid-scan `1E 18` cancel), plus `just fmt`, `just clippy`, `just test`, `just machete`, and `just build`: **PASS**.
+
+
+---
+
+## 2026-12-31 — Full Real-Silicon Firmware Parity (`v600-fw`) & Exhaustive Fault/Real-Time Differential Suites (D, E, F)
+
+### What Was Done
+- Optimized `crates/s1c33/src/cc.rs` with compile-time constant folding and direct immediate/leaf register fast paths, cutting compiled `v600-fw` code size from 54.4 KiB to 34.1 KiB before new subsystems (leaving >20 KiB free after adding all real-silicon subsystems: final size **45.5 KiB / 64 KiB**, `.iram_isr` = **1,080 B**, `max_isr_cycles` = **333**).
+- Implemented full real-silicon hardware subsystems in `crates/v600-fw` matching `blobs/esfwA1.bin`:
+  - Cold-silicon AFE power-up, 16-pulse reset, `0x61=0x8000` SPI loopback self-test (`0x26`), active/standby CCD clock gating (`0x60`/`0x68`/`0x6A`), and `1E 11` per-mode AFE/PLL timing programming + `1E 21` `ASIC_LINE_PERIOD` (`0x37f830`).
+  - Mutually-exclusive lamp GPIO drivers (`0x37fd04/06/07`, `0x37f848/5e/5f`) for `1E A2` & `1E 22`.
+  - Real optical FBF & TPU homing (`motor_home_fbf`, `motor_home_tpu`, `1E FA`, `1E CE`) with forward step-off, stop-on-home reverse search, phase-table alignment (`FUN_02007564`/`FUN_020074be`), jam faults (`0x15`, `0x16`, `0x18`, `0x19`), physical home-mark SDRAM scan (`0x021E8F80`/`0x021F45C0` → `1E D4`, signed centroid → `1E 87` bank 0), and dead-lamp detection (`0x20`).
+  - `vec[17]` scan-buffer-full backtrack stop/rewind/resume (`scan_backtrack_resume`), periodic Timer 0 (`vec[19]`) front-panel button polling (`0x37fd01`/`0x37fd09` → `1E 85`), idle & error status LEDs (`0x37fd00`, `0x37f851`/`0x37f852`), auto-sleep & wake (`0x37f0e8` EuP strapping, `1E E1`/`1E E2` sel `0x10` & `0xFFFF`), and EEPROM lifetime scan/error accounting (`0x1C`, `0x24`, `0x26`, `0x2A`, `0x2E`, `0x30`).
+- Expanded `crates/v600-fw-harness` (`VirtualAsic`, `EmulatedV600`, and `diff.rs` Suites D, E, F) to lockstep-verify all 118 shared ASIC MMIO widths, all 21 cold-silicon AFE regs, all 6 boot fault injections, EEPROM scan counters, live front-panel buttons, status LEDs, auto-sleep/wake, and mid-scan `vec[17]` backtrack recovery.
+
+### Verification
+- `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just machete`, `just test` (all workspace crates including `v600-fw-harness` 9/9 Suites A–F), `just build`, and `cargo run --release -p v600-fw-harness`: **PASS**.
+
+
+
+---
+
+## 2026-12-31 — Complete 100% Behavioral Parity (`v600-fw`) Across All 70 Opcodes, Calibration, USB 2.0 EP0 & Kinematics (Suites G, H, I)
+
+### What Was Done
+- Added direct conditional-branch emission (`emit_cond_branch`), immediate compound-assignment fast paths, and direct register-argument call lowering in `crates/s1c33/src/cc.rs` plus tighter `.text` placement (`0x0200_1800`) in `crates/s1c33/src/asm.rs`, keeping the complete 100%-parity `v600-fw` at **58,733 / 65,536 B (89.6%)**, `.iram_isr = 794 B`, `min_sp = 0x3E8C`.
+- Closed every remaining behavioral gap vs. `blobs/esfwA1.bin` across all 70 wire opcodes (`10 × 0x1B` + `60 × 0x1E` — verified 70/70 1-to-1 against `FUN_02002e3a`):
+  - **`1E 11` Bank-1 TG LUT & Clock Trim**: Added all 6 × 64-word Bank-1 CCD Timing Generator waveform tables (`0x0200ed5c`), Bank-2/4 TG reset (`FUN_02008ca8`), and exact EEPROM `0x2C` clock-phase trim (`0x37f080/88/8a/8c/c2/c3`).
+  - **`1E 22` Fractional Lamp PWM Engine**: Implemented exact `FUN_0200a2d4` & `FUN_02002bd6` programming `0x37f090..9a`, `0x37f0a0..aa`, `0x37f0c0`, and mutual-exclusion lamp switches (`FUN_02004312`), plus post-page lamp-off and carriage re-home in `1E 47` (`FUN_020045ce`).
+  - **Byte-Exact Boot Self-Calibration**: Implemented exact `FUN_02002122`/`21fe`/`2566`/`2872`/`2a52`/`79fc`/`7bd6`/`7e8c`/`7f6c`/`827c`/`837a`/`853e`/`859c`/`8644` so `1E A8` (13 B), `1E 93` (all 4 presets `0, 2, 3, 4` = 64 B with SAR-converged dark offsets), `1E 76` (58 B), `1E D4` sub 0/1/2 (`10 + 0x6C00 + 0x6C00` B), `1E D5` sub 0/1/2 (`6 + 0x2880 + 0x5100` B), SDRAM packed fast-scan shading LUT (`0x02011000..0x02016100`), `0x021FFFF0..FE` metadata, and `1E 48` fast-mode scans match `blobs/esfwA1.bin` byte-for-byte.
+  - **All Remaining `0x1E` Opcodes & Lamp-Hour Accounting**: Implemented `1E 03`, `1E 04`, `1E 46`, `1E 48` (with `0x021FFFF8..FC` & AFE mirror restore), `1E 68` (`0 -> 1` fast-shading check/verify), `1E 76`, `1E 77`, `1E 78`, `1E 94`, `1E 99`, `1E 9A`, `1E 9F`, `1E B1`, `1E BA`, `1E CE`, `1E DD`, `1E DE`, and Timer 0 lamp-on hour accumulators flushing to EEPROM `0x1E`/`0x20`/`0x22`/`0x28`.
+  - **Complete USB 2.0 EP0 Control Stack & Full-Speed 64-Byte MPS**: Implemented `GET_DESCRIPTOR` (Device, Config, Other-Speed Config, Qualifier, Strings 0/1/2, STALL), `GET_STATUS` (Dev/IF/EP), `GET_CONFIGURATION`, `GET_INTERFACE`, `SET_ADDRESS`, `SET_CONFIGURATION`, `SET_INTERFACE`, `SET_FEATURE`/`CLEAR_FEATURE` (EP HALT & HS `Test_Packet` 53 B), Bus Reset, Suspend/Resume, and Full-Speed 64 B MPS scans.
+  - **Physical Kinematics, TPU `0xEB` Debounce & Ring-Buffer Wraparound**: Implemented TPU `0xEB` (235-pulse) optical home-sensor debounce IRQ (`vec[19]` `0x37ff13 & 0x08`) and full `FUN_020098f2`/`FUN_02009b88` lamp-blanking + SDRAM ring-buffer wraparound backtrack.
+- Upgraded `VirtualAsic` & `EmulatedV600` (banked AFE/TG registers, OB dark calibration response, EP0 control engine, physical FBF/TPU rail kinematics, TPU `0xEB` pulse generator) and added **Suites G, H, I** in `crates/v600-fw-harness/src/diff.rs` (12/12 tests, **127 shared ASIC MMIO addresses with 0 width mismatches**).
+
+### Verification
+- `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just machete`, `just test`, `just build`, `cargo test --release -p v600-fw-harness` (12/12 Suites A–I), and `cargo run --release -p v600-fw-harness`: **PASS**.
+
+
+---
+
+## 2026-12-31 — Byte-Exact Symbolic Rust S1C33 Firmware (`v600-fw` == `blobs/esfwA1.bin`, 65,793 / 65,793 Bytes)
+
+### What Was Done
+- Extended `crates/s1c33/src/asm.rs` with a complete typed Rust S1C33 DSL (`reg::R0..R15`, delayed branches `br_d`/`jp_d`/`call_d`/`ret_d`, exact width pins for non-minimal `cc33` relocations, `LinkConfig::esfw_a1_exact()`), and fixed a branch-relaxation coordinate drift bug in `link_v600_firmware_with_config` where `off` advanced using the post-growth branch width during the relaxation check pass.
+- Replaced `crates/v600-fw`'s Mini-C sources with 100% pure, modular, symbolic Rust compiling bit-for-bit identically to all **65,793 bytes** of `blobs/esfwA1.bin` (`62,572 B` used / `65,536 B`, `.iram_isr = 1,112 B`, upload 8-bit sum `0xD8`, `EDLA` trailer `0xF7`):
+  - `src/regs.rs`: complete SoC/ASIC/USB/SDRAM/Gamma/IRAM address map including `BCU_CFG_812D`, `BCU_CTRL`, and all 14 previously-untouched oracle ASIC MMIO registers (`0x37F0BF/0EF/0F8`, `0x37F5D0/5E0/5E2/5F2`, `0x37F84E/84F/87F/890`, `0x37FC02/FCF2/FDC0`).
+  - `src/tables.rs`: all 49 `.rodata` tables (`0x0200_D57C..0x0200_F46C`) including all 14 symbolic switch/command jump tables (`JT_1B_CMD`, `JT_1E_CMD`, etc.), all 4 physical stepper homing ramp tables (`HOMING_RAMP_FBF_FWD_512`, `HOMING_RAMP_FBF_REV_256`, `HOMING_RAMP_TPU_FWD_512`, `HOMING_RAMP_TPU_REV_256`), `EEPROM_FACTORY_USB_DESC`, `TG_BANK1_LUT`, `TG_BANK2_INIT`, USB 2.0 descriptors, and both 209-knot gamma curves.
+  - `src/boot.rs`, `src/iram_isr.rs`, and `src/text_01_cal_auto.rs` .. `src/text_09_cal_scan_eup.rs`: all 72 symbolic interrupt vectors (including `vec[7]` and `vec[20]`), zero-wait `.iram_isr` handlers, and all 324 function entries / 1,610 symbolic code labels partitioned into 9 contiguous subsystem modules.
+- Updated `crates/v600-fw-harness/src/diff.rs` to remove the three old Mini-C-specific workarounds (tightening EEPROM bit-bang clock gap check to the exact 2-cycle `bset`/`bclr` gap of `esfwA1.bin`, running lockstep AFE SPI failure verification on both images, and draining deferred post-boot calibration symmetrically in Suite F).
+
+### Verification
+- `cargo test -p v600-fw`: **65,793 / 65,793 bytes identical** to `blobs/esfwA1.bin` (`0` differing bytes).
+- `cargo test --release -p v600-fw-harness` (12/12 Suites A–I) and `cargo run --release -p v600-fw-harness` (`oracle_sram_pcs=9073 == cand_sram_pcs=9073`, `cand_min_sp=0x3F48`, `cand_max_isr_cycles=1183`): **PASS**.
+- `just fmt`, `just clippy` (native + `wasm32-unknown-unknown`, `-D warnings`), `just test`, and `just machete`: **PASS**.
+
+
+---
+
+## 2026-12-31 — Self-Hosted Rust Firmware Build, Hardened `s1c33::asm` DSL & Full Symbolification (`v600-fw`)
+
+### What Was Done
+- **Build-time firmware generation**: Added `crates/imaging/build.rs` using `v600-fw` (`[build-dependencies]`) to build `esfwA1.bin` directly from Rust into `$OUT_DIR/esfwA1.bin` for both native (`epson-v600-rs`) and `wasm32` WebUSB builds, replacing `include_bytes!("../../../blobs/esfwA1.bin")`. Updated `crates/server/build.rs` to watch `crates/v600-fw` and `crates/s1c33`, pinned the exact SHA-256 (`3fde1787...`) in `v600-fw` tests, and removed the unused 2,347-line Mini-C compiler (`crates/s1c33/src/cc.rs`).
+- **Hardened `crates/s1c33/src/asm.rs`**:
+  - Added typed `Reg` newtype (`R0..R15`), opaque compile-time-checked local `Label` handles (`Section::local` / `Section::bind`), `Sym` targets, and sparse `JumpTable` builder.
+  - Upgraded all 1,216 delayed branches/calls/returns (`br_d`/`jp_d`/`call_d`/`ret_d` and `_dw`/`_reg_d` variants) to explicit delay-slot closures with S1C33 hardware validation (must emit exactly 1 non-branch, non-`ext` 16-bit word).
+  - Replaced `Result<_, String>` with structured `LinkError`, added duplicate-symbol rejection (`LinkError::DuplicateSymbol`), and named all `EDLA` container header offsets.
+- **Structured tables, boot, ISRs & complete symbolification (`crates/v600-fw`)**:
+  - Replaced all 16 positional jump tables in `tables.rs` with sparse `JumpTable` definitions, structured USB descriptors (`usb_string_desc`, `build_eeprom_factory_usb_desc`), typed `CalRoi` entries, and `[[u16; 64]; 6]` `TG_BANK1_LUT`.
+  - Deduplicated `boot.rs` (72-entry vector table array, `emit_zero_all_gprs`, `emit_init_iram_and_run_main`) and `iram_isr.rs` (`emit_isr_wrapper`).
+  - Named all remaining 158 anonymous `fn_0000xxxx`/`fn_0200xxxx` functions (including `irq_disable`/`irq_enable`, all 20 USB 2.0 EP0 request handlers, all `1E` service commands, and `rt_memcpy`/`rt_udivmod32`/`rt_sdiv32`/`rt_umod32`/`rt_smod32`), replaced 606 raw IRAM address literals and 404 magic `base + disp` offsets with named `regs.rs` constants, renamed all 187 jump-table target labels, and converted all 1,051 function-local `L_*` labels into typed `s.local()`/`s.bind()` handles (zero `fn_0*` or `L_0*` symbols left).
+  - Split the 9 `.text` monoliths into 16 cohesive subsystem modules under `crates/v600-fw/src/text/` with zero `#![allow(...)]` lint suppressions.

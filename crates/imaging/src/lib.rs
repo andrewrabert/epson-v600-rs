@@ -7,5 +7,6 @@ pub mod image;
 pub mod imaging;
 pub mod pipeline;
 
-/// Embedded `esfwA1.bin` S1C33 firmware (65,793 bytes).
-pub const EMBEDDED_FIRMWARE: &[u8] = include_bytes!("../../../blobs/esfwA1.bin");
+/// Byte-exact GT-X820 (`esfwA1.bin`) S1C33 firmware (65,793 bytes),
+/// built directly from `crates/v600-fw` at compile time.
+pub const EMBEDDED_FIRMWARE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/esfwA1.bin"));

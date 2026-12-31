@@ -1167,6 +1167,7 @@ dependencies = [
  "moxcms",
  "png",
  "tempfile",
+ "v600-fw",
  "zune-core",
  "zune-jpegxl",
 ]
@@ -4263,6 +4264,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "s1c33"
+version = "0.1.0-dev"
+
+[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5167,6 +5172,23 @@ dependencies = [
  "esint-v600",
  "serde",
  "serde_json",
+ "v600-harness",
+]
+
+[[package]]
+name = "v600-fw"
+version = "0.1.0-dev"
+dependencies = [
+ "s1c33",
+]
+
+[[package]]
+name = "v600-fw-harness"
+version = "0.1.0-dev"
+dependencies = [
+ "esint-v600",
+ "s1c33",
+ "v600-fw",
  "v600-harness",
 ]
 

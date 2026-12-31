@@ -4,9 +4,12 @@ members = [
     "crates/epson-v600",
     "crates/esint-v600",
     "crates/imaging",
+    "crates/s1c33",
     "crates/server",
     "crates/ui",
     "crates/v600-cli",
+    "crates/v600-fw",
+    "crates/v600-fw-harness",
     "crates/v600-harness",
 ]
 default-members = [
@@ -24,6 +27,8 @@ epson-v600-imaging = { path = "crates/imaging" }
 epson-v600-server = { path = "crates/server" }
 epson-v600-ui = { path = "crates/ui" }
 esint-v600 = { path = "crates/esint-v600" }
+s1c33 = { path = "crates/s1c33" }
+v600-fw = { path = "crates/v600-fw" }
 v600-harness = { path = "crates/v600-harness" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std", "wasmbind"] }
 clap = { version = "4", features = ["derive"] }

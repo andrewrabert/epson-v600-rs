@@ -1,0 +1,12 @@
+[package]
+name = "v600-fw-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Offline S1C33 CPU + VirtualAsic differential test harness for Epson V600 (GT-X820) firmware esfwA1.bin"
+
+[dependencies]
+esint-v600.workspace = true
+s1c33.workspace = true
+v600-fw.workspace = true
+v600-harness.workspace = true

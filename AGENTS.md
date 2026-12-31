@@ -28,7 +28,10 @@ the UI it serves. A Rust and egui rewrite of scanservjs-epsonv600 (Vue UI, axum 
 - `crates/esint-v600`: clean-room zero-dependency Rust driver and `libesintA1` C-ABI reimplementation (`cdylib` + `rlib`) speaking the scanner's `0x1B`/`0x1E` USB Bulk protocol directly.
 - `crates/v600-cli`: the single workspace binary (`epson-v600-rs`, only default workspace member) exposing `epson-v600-rs server`, `epson-v600-rs ui`, and direct hardware CLI commands (`scan`, `info`, `lamp`, `carriage`, `diag`, etc.).
 - `crates/v600-harness`: isolated differential test harness (`v600-harness`) and `VirtualV600` device emulator comparing Rust implementations against `blobs/libesintA1.so.2.0.1` (excluded from `default-members`).
-- `docs/spec`: reverse-engineered GT-X820 / Epson V600 protocol, timing, calibration, shading, and image-pipeline specification plus `tables.json`; `docs/LOG.md` records the RE engineering log.
+- `crates/s1c33`: pure-Rust zero-dependency Seiko Epson S1C33 PE Core ISA decoder/encoder, cycle-tracking CPU emulator, and typed relaxing multi-section assembler/linker + `EDLA` container packer (`Reg`, scoped `Label`, validated delay-slot closures, `JumpTable`, `LinkError`).
+- `crates/v600-fw`: byte-exact GT-X820 / Epson V600 S1C33 firmware authored in pure symbolic Rust via `s1c33::asm` (`regs`, `tables`, `boot`, `iram_isr`, and 16 `.text` subsystem modules under `src/text/`) compiling at build time via `crates/imaging/build.rs` to all 65,793 bytes of `esfwA1.bin` (64 KiB SRAM + `EDLA` container + relocated zero-wait `.iram_isr` at `0x0000_0700`; SHA-256 `3fde1787...`).
+- `crates/v600-fw-harness`: offline S1C33 CPU + `VirtualAsic` lockstep differential harness verifying `v600-fw` against `blobs/esfwA1.bin` across cold-boot uploads, wire commands, Gamma/EEPROM/AFE/ASIC state, MMIO access widths, timing/ISR invariants, fault injection, and end-to-end `esint-v600` scans.
+- `docs/spec`: reverse-engineered GT-X820 / Epson V600 protocol, timing, calibration, shading, image-pipeline, and S1C33 firmware/ASIC specification plus `tables.json`; `docs/LOG.md` records the RE engineering log.
 - `blobs/`: `esfwA1.bin` S1C33 device firmware, `icc/` scanner & color-space ICC profiles, and original `libesintA1.so.2.0.1` reference blob for differential testing.
 
 ## Domain

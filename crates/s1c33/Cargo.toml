@@ -1,0 +1,9 @@
+[package]
+name = "s1c33"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency Seiko Epson S1C33 PE Core disassembler, cycle-tracking CPU emulator, and assembler/linker"
+
+[dependencies]
+# Intentionally zero external dependencies.

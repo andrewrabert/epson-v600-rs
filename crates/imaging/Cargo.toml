@@ -15,5 +15,8 @@ png = "0.18"
 zune-core = "0.5"
 zune-jpegxl = "0.5"
 
+[build-dependencies]
+v600-fw = { workspace = true }
+
 [dev-dependencies]
 tempfile = "3"

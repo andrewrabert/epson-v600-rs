@@ -1,0 +1,9 @@
+[package]
+name = "v600-fw"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Clean-room S1C33 PE Core firmware reimplementation for Epson Perfection V600 Photo (GT-X820)"
+
+[dependencies]
+s1c33.workspace = true
