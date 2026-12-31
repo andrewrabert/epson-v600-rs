@@ -2,9 +2,12 @@
 
 A self-contained Rust CLI, HTTP server, and UI for the Epson Perfection V600 Photo scanner.
 
-![Epson Perfection V600 Photo UI](docs/screenshot.jpg)
+| Appliance | WebUSB |
+|-----------|--------|
+| ![The UI served by the appliance](docs/screenshot.jpg) | ![The UI driving the scanner over WebUSB from GitHub Pages](docs/screenshot-webusb.jpg) |
 
 - **HTTP server & web UI** (`epson-v600-rs server`) — REST API under `/api/v1` and a self-contained WebAssembly egui UI served at `/`
+- **WebUSB** ([andrewrabert.github.io/epson-v600-rs](https://andrewrabert.github.io/epson-v600-rs/)) — the same UI driving the scanner straight from a WebUSB-capable browser, no server required
 - **Desktop UI** (`epson-v600-rs ui`) — native egui window connected to a running server
 - **CLI** (`epson-v600-rs <command>`) — direct hardware scanning, lamp/carriage control, front-panel button monitoring, firmware management, and low-level diagnostics
 
