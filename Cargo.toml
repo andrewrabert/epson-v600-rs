@@ -35,6 +35,11 @@ thiserror = "2"
 vergen-gix = { version = "10", features = ["emit_and_set"] }
 
 [profile.release]
-lto = true
-strip = "debuginfo"
+lto = "fat"
 codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.wasm-release]
+inherits = "release"
+strip = "debuginfo"

@@ -40,19 +40,14 @@ fn compile_ui(workspace_root: &Path) -> PathBuf {
     let mut cmd = Command::new(env::var_os("CARGO").expect("CARGO"));
     cmd.current_dir(workspace_root).args([
         "build",
-        "--release",
+        "--profile",
+        "wasm-release",
         "-p",
         "epson-v600-ui",
         "--bin",
         "epson-v600-ui",
         "--target",
         "wasm32-unknown-unknown",
-        "--config",
-        "profile.release.opt-level=\"z\"",
-        "--config",
-        "profile.release.panic=\"abort\"",
-        "--config",
-        "profile.release.strip=true",
     ]);
     for var in [
         "RUSTFLAGS",
@@ -85,7 +80,7 @@ fn compile_ui(workspace_root: &Path) -> PathBuf {
         "building crates/ui for wasm32-unknown-unknown failed; \
          if the target is missing, run: rustup target add wasm32-unknown-unknown"
     );
-    wasm_target_dir.join("wasm32-unknown-unknown/release/epson-v600-ui.wasm")
+    wasm_target_dir.join("wasm32-unknown-unknown/wasm-release/epson-v600-ui.wasm")
 }
 
 fn inline(wasm: &Path, out_dir: &Path) {
